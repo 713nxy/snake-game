@@ -3569,7 +3569,7 @@ class UI:
         for index, entry in enumerate(entries):
             y = row_top + index * row_step
             rect = (padding, y, width, row_h)
-            incompatible = entry.rule_version != S.RULE_VERSION
+            incompatible = entry.rule_version != RULE_VERSION
             accent = COLOR_LOSE if incompatible else (
                 COLOR_GOLD if entry.won else COLOR_BOARD_EDGE
             )

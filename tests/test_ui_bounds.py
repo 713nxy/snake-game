@@ -74,6 +74,25 @@ class UiBoundsTests(unittest.TestCase):
             self.check_buttons(ui, w, h, f"{size}px 暂停页")
             store.close()
 
+    def test_replay_list_renders_with_old_and_new_versions(self):
+        """录像列表含旧版本录像时必须能渲染（曾因 S.RULE_VERSION 未定义崩溃）。"""
+        import tempfile
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            db = S.SqliteStore(Path(d) / "replays.db")
+            rs = S.ReplayStore(db)
+            for version, score in (("2.1", 360), ("2.2", 160)):
+                rs.save(S.ReplayEntry(
+                    seed=7, mode="classic", score=score, duration=12.0, steps=100,
+                    rule_version=version, player_name="TEST", control_mode="player",
+                    actions=[{"frame": 1, "action": "UP"}],
+                ))
+            config, screen, renderer, ui = self.build_ui(20)
+            # 关键：这两行在修复前会抛 NameError: name 'S' is not defined
+            ui.draw_replays(rs)
+            self.assertEqual(len(ui.buttons), 3, "两条录像 + 返回按钮")
+            self.check_buttons(ui, *config.screen_size, "20px 录像列表")
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
