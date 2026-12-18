@@ -9,6 +9,10 @@ venv/
 .idea/
 .gradio/
 
+# 误传的课程练习代码（与本游戏无关，本地保留但不入库）
+code/
+code2/
+
 # 本地数据与自检输出
 code2/db/
 frame.png
