@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE / 工具产物
+.idea/
+.gradio/
+
+# 本地数据与自检输出
+code2/db/
+frame.png
