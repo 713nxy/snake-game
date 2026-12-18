@@ -16,11 +16,13 @@ code2/
 # 本地数据与自检输出
 code2/db/
 frame.png
+*.miora
 
 # 构建产物（由 PyInstaller / 打包脚本本地生成，不入库）
 dist/
 build/
 *.spec
+!NeonSnake.spec
 NeonSnake-免Python运行包.zip
 
 # 本地存档与用户数据（成绩属于个人隐私，不入库）
