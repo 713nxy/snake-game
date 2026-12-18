@@ -1,33 +1,49 @@
-"""贪吃蛇 Snake —— 基于 pygame 的经典网格游戏。
+"""NEON SNAKE —— 从单屏 demo 升级为完整流程的 pygame 贪吃蛇。
 
-分层结构（规则层完全不依赖 pygame，可在无窗口环境下直接做逻辑测试）::
+对照四张改进截图实现：
+1. 完整游戏界面：主菜单 / 模式选择 / 暂停 / 结算 / 设置 / 排行榜，霓虹发光风格。
+2. 完整状态机：MENU / READY / PLAYING / PAUSED / SETTINGS / LEADERBOARD / GAME_OVER / WON。
+3. 四种游戏模式：经典、障碍、限时、生存。
+4. 食物与道具系统：普通食物、限时黄金食物、减速/加速/护盾道具，
+   由独立的 Food / PowerUp / EffectManager 管理，不塞进 step() 的分支里。
+5. 画面与操作细节：蛇身插值与弹性、对象池粒子、动态环境光、六套皮肤、
+   转向/死亡反馈、可调速度、分辨率档位与减弱动效选项。
+6. SQLite 排行榜与成就系统：player_records / achievements / stats 三张表，
+   支持旧 JSON 成绩迁移，六项成就与累计统计持久化。
+7. AI 自动寻路与录像回放：BFS / A* / 哈密顿回路三种策略，确定性重放存 SQLite。
+   游戏中按 F1 或 Tab 可随时关闭 AI 并接管，再按一次恢复上次的 AI 类型。
 
-    配置层   Config                      所有可调数值集中在一处
-    规则层   Direction / Snake / GameState / StepResult / SnakeGame
+分层结构（规则层不依赖 pygame，可在无窗口环境下直接做逻辑测试）::
+
+    配置层   Config                      全部可调参数集中在一处
+    规则层   Direction / Snake / GameState / SnakeGame / Food / PowerUp / EffectManager
+    数据层   SqliteStore / Leaderboard / AchievementSystem / SettingsStore
     音频层   Sfx                         程序化合成、统一总线音量与触发节流
-    渲染层   Renderer                    布局、配色、信息层级与交互反馈
+    渲染层   Renderer + UI               布局、霓虹视觉、菜单与交互反馈
     驱动层   main                        单一「事件 → 更新 → 绘制」循环 + 固定步长
 
-实现遵循 gamedev-skills 中 pygame-core / game-loop / input-systems /
-performance-optimization / game-ui-ux / game-feel / audio-design /
-game-visuals 的规范：规则与显示解耦；每帧排空事件并钳制 dt；输入按「动作」
-映射；缓存静态绘制与文本；用状态机管理画面；反馈绑定到状态变化而非每帧；
-音效统一音色、音阶与总线增益，只在事件边界触发并做节流。
+兼容 Python 3.9+（仅使用 typing.Optional/Dict/List 等旧式泛型，不依赖 3.10 语法）。
 """
 
 from __future__ import annotations
 
 import argparse
 import array
+import heapq
+import json
 import math
 import os
 import random
+import sqlite3
 import sys
 import time
 from collections import deque
-from dataclasses import dataclass
+from functools import lru_cache
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from enum import Enum, auto
-from typing import Deque, Dict, Optional, Sequence, Set, Tuple
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 try:  # 规则层不依赖 pygame；未安装时仍可 import 本模块运行无头逻辑测试
     import pygame
@@ -35,28 +51,42 @@ except ImportError:  # pragma: no cover - 仅在缺少 pygame 的环境触发
     pygame = None
 
 Cell = Tuple[int, int]
+Color = Tuple[int, int, int]
 
-# ========== 视觉常量：统一深蓝灰背景 + 青绿主强调 + 珊瑚红点缀 ==========
-# game-visuals: 把最亮的强调色限制在少数位置，其余层次靠明度而非高饱和色
-COLOR_WINDOW = (16, 20, 26)
-COLOR_PANEL = (22, 28, 36)
-COLOR_BOARD = (12, 16, 22)
-COLOR_BOARD_EDGE = (40, 52, 64)
-COLOR_GRID = (25, 32, 41)
-COLOR_TEXT = (232, 238, 245)
-COLOR_TEXT_DIM = (122, 138, 156)
-COLOR_TEXT_FAINT = (74, 88, 104)
-COLOR_ACCENT = (86, 214, 168)
-COLOR_ACCENT_DIM = (46, 128, 100)
-COLOR_ACCENT_TRACK = (34, 44, 54)
-COLOR_HEAD = (190, 248, 222)
-COLOR_BODY = (62, 176, 136)
-COLOR_BODY_ALT = (46, 140, 108)
-COLOR_FOOD = (240, 112, 106)
-COLOR_FOOD_HILIGHT = (255, 196, 186)
-COLOR_EYE = (16, 26, 30)
-COLOR_WIN = (86, 214, 168)
-COLOR_LOSE = (240, 112, 106)
+# 录像重放时校验规则版本；规则或随机生成方式变动时递增，避免旧录像错位。
+RULE_VERSION = "2.1"
+
+# ========== 视觉常量：深蓝黑底 + 青绿主色 + 品红/青蓝霓虹点缀 ==========
+# 只把最亮的霓虹色留给标题、选中项与拾取物，其余靠明度分层，避免满屏高饱和。
+COLOR_WINDOW = (9, 11, 19)
+COLOR_PANEL = (16, 20, 33)
+COLOR_PANEL_LIGHT = (24, 30, 48)
+COLOR_BOARD = (8, 10, 18)
+COLOR_BOARD_EDGE = (48, 62, 92)
+COLOR_GRID = (19, 25, 39)
+COLOR_OBSTACLE = (58, 70, 100)
+COLOR_OBSTACLE_EDGE = (86, 104, 148)
+COLOR_DANGER = (220, 62, 96)
+COLOR_TEXT = (235, 242, 255)
+COLOR_TEXT_DIM = (140, 156, 184)
+COLOR_TEXT_FAINT = (82, 96, 122)
+COLOR_ACCENT = (52, 232, 200)
+COLOR_ACCENT_DIM = (34, 136, 120)
+COLOR_ACCENT_TRACK = (28, 42, 56)
+COLOR_HEAD = (198, 255, 232)
+COLOR_BODY = (62, 190, 154)
+COLOR_BODY_ALT = (42, 148, 122)
+COLOR_FOOD = (244, 92, 108)
+COLOR_FOOD_HILIGHT = (255, 198, 190)
+COLOR_GOLD = (255, 198, 66)
+COLOR_GOLD_HILIGHT = (255, 240, 176)
+COLOR_ICE = (104, 196, 255)
+COLOR_PURPLE = (178, 106, 255)
+COLOR_EYE = (12, 24, 28)
+COLOR_NEON_PINK = (255, 68, 162)
+COLOR_NEON_CYAN = (64, 226, 255)
+COLOR_WIN = (52, 232, 200)
+COLOR_LOSE = (255, 82, 112)
 
 # 常见中文字体文件名（按优先级）；只做文件存在性检查，不扫描系统注册表
 FONT_FILENAMES = (
@@ -69,9 +99,9 @@ FONT_FILENAMES = (
 )
 
 
-def _font_directories():
+def _font_directories() -> List[str]:
     """跨平台字体目录候选：用环境变量与常见目录，不硬编码盘符。"""
-    directories = []
+    directories: List[str] = []
     windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
     if windir:
         directories.append(os.path.join(windir, "Fonts"))
@@ -94,29 +124,65 @@ def _font_directories():
     return directories
 
 
-@dataclass(frozen=True)
+@dataclass
 class Config:
-    """一局游戏的全部可调参数；改这里而不是散落在各处的魔法数字。"""
+    """一局游戏的全部可调参数；改这里而不是散落在各处的魔法数字。
 
-    cell_size: int = 20
-    grid_width: int = 30
+    设置界面会就地修改本对象的字段，因此不再使用 frozen。
+    """
+
+    cell_size: int = 24
+    grid_width: int = 28
     grid_height: int = 20
     initial_speed: int = 8           # 每秒移动的格数（步/秒）
     max_speed: int = 20              # 难度上限
     speed_up_every: int = 50         # 每累计多少分提速 1 步/秒
     score_per_food: int = 10
+    golden_score: int = 30           # 黄金食物得分
+    golden_chance: float = 0.14      # 每次生成食物为黄金的概率
+    golden_ttl: float = 6.0          # 黄金食物存在秒数
+    powerup_ttl: float = 12.0        # 道具存在秒数
+    powerup_spawn_every: int = 3     # 每吃 N 个食物尝试生成一个道具
+    effect_duration: float = 6.0     # 减速 / 加速效果秒数
+    slow_factor: float = 0.60
+    fast_factor: float = 1.45
+    time_attack_seconds: float = 60.0
+    time_bonus_golden: float = 5.0   # 限时模式吃黄金食物奖励秒数
+    survival_shrink_every: int = 4   # 生存模式每吃 N 个食物缩小一圈危险区
+    ready_seconds: float = 3.0       # READY 倒计时
     render_fps: int = 60             # 渲染与事件帧率，与逻辑步长解耦
-    max_frame_dt: float = 0.05       # 钳制卡顿（拖窗、断点），避免一次补跑多步
+    max_frame_dt: float = 0.05       # 钳制卡顿，避免一次补跑多步
     max_catchup_steps: int = 3       # 单帧最多补跑的逻辑步，防「死亡螺旋」
     max_buffered_turns: int = 2      # 转向缓冲长度，防止连按导致 180° 掉头
     # UI 布局：棋盘之外独立出顶栏与底栏，信息不再压在游戏区上
-    hud_height: int = 64
-    footer_height: int = 32
-    padding: int = 14
+    hud_height: int = 72
+    footer_height: int = 34
+    padding: int = 16
     speed_segments: int = 10
     # 音频总线（0..1 滑块，内部按平方映射为线性增益）
     master_volume: float = 0.80
     sfx_volume: float = 0.85
+    # 设置项
+    show_grid: bool = True
+    show_glow: bool = True
+    key_scheme: int = 0              # 0=方向键/WASD 1=仅WASD 2=IJKL
+    difficulty: int = 1              # 索引 DIFFICULTIES
+    skin: str = "neon"               # SKINS 中的 code
+    speed_bonus: int = 0             # 初始速度微调：-2 慢 / 0 标准 / +2 快 / +4 极速
+    resolution_index: int = 1        # 索引 RESOLUTIONS
+    show_particles: bool = True      # 可关闭粒子特效
+    reduce_motion: bool = False      # 减少动态效果（关插值/抖动/环境光）
+    # AI 与录像
+    control_mode: str = "player"     # player / ai / demo（demo = AI + 搜索可视化）
+    ai_difficulty: int = 0           # 索引 AI_ALGORITHMS：BFS / A* / 哈密顿
+    ai_show_search: bool = False     # 演示模式显示搜索过程
+    auto_record: bool = True         # 每局自动录制输入序列
+    replay_speed: int = 1            # 回放速度倍率 1 / 2 / 4
+
+    @property
+    def cell_size_for_resolution(self) -> int:
+        return RESOLUTIONS[self.resolution_index][0] if 0 <= self.resolution_index \
+            < len(RESOLUTIONS) else 24
 
     @property
     def board_size(self) -> Tuple[int, int]:
@@ -145,10 +211,8 @@ class Config:
     def footer_y(self) -> int:
         return self.screen_height - self.footer_height
 
-    @property
-    def cell_count(self) -> int:
-        return self.grid_width * self.grid_height
 
+# ========== 规则层 ==========
 
 class Direction(Enum):
     """四个移动方向；用枚举代替裸元组，反向判断与调试输出都更安全。"""
@@ -167,7 +231,6 @@ class Direction(Enum):
         return _OPPOSITE[self]
 
     def apply(self, cell: Cell) -> Cell:
-        """返回从 cell 沿本方向前进一步的格子。"""
         return cell[0] + self.dx, cell[1] + self.dy
 
 
@@ -179,19 +242,144 @@ _OPPOSITE: Dict[Direction, Direction] = {
 }
 
 
-class Snake:
-    """蛇身与转向缓冲；body[0] 为蛇头。
+class GameState(Enum):
+    """完整游戏流程状态机（截图 2）。
 
-    用 deque 做 O(1) 的头插/尾删，并维护 occupied 集合使自撞检测为 O(1)，
-    避免每步对整条蛇做线性扫描。
+    MENU / SETTINGS / LEADERBOARD 属于菜单态；READY 是开局倒计时；
+    PLAYING ↔ PAUSED 是游戏态；GAME_OVER / WON 是结算态。
     """
 
-    def __init__(
-        self,
-        spawn: Cell,
-        direction: Direction = Direction.RIGHT,
-        max_buffered_turns: int = 2,
-    ) -> None:
+    MENU = auto()
+    READY = auto()
+    PLAYING = auto()
+    PAUSED = auto()
+    SETTINGS = auto()
+    LEADERBOARD = auto()
+    ACHIEVEMENTS = auto()
+    SKINS = auto()
+    GAME_OVER = auto()
+    WON = auto()
+    REPLAY = auto()          # 录像列表（回放播放时复用 PLAYING 状态）
+
+
+class ControlMode(Enum):
+    """蛇的控制来源；作为设置项存在，不改变既有四种游戏玩法。"""
+
+    PLAYER = "player"
+    AI = "ai"
+    DEMO = "demo"           # AI 自动寻路 + 显示搜索过程
+
+    @property
+    def is_ai(self) -> bool:
+        return self is not ControlMode.PLAYER
+
+
+class GameMode(Enum):
+    """截图 3：四种玩法。经典与障碍为初期重点，限时与生存同样已实现。"""
+
+    CLASSIC = auto()
+    CHALLENGE = auto()
+    TIME_ATTACK = auto()
+    SURVIVAL = auto()
+
+
+@dataclass(frozen=True)
+class ModeInfo:
+    label: str
+    english: str
+    description: str
+    color: Tuple[int, int, int]
+
+
+MODE_INFO: Dict[GameMode, ModeInfo] = {
+    GameMode.CLASSIC: ModeInfo(
+        "经典模式", "CLASSIC", "保留核心规则，随分数加速，挑战最高分", COLOR_ACCENT
+    ),
+    GameMode.CHALLENGE: ModeInfo(
+        "障碍模式", "CHALLENGE", "地图随机生成墙壁，需要规划移动路线", COLOR_GOLD
+    ),
+    GameMode.TIME_ATTACK: ModeInfo(
+        "限时模式", "TIME ATTACK", "60 秒内尽量得分，黄金食物奖励时间", COLOR_NEON_PINK
+    ),
+    GameMode.SURVIVAL: ModeInfo(
+        "生存模式", "SURVIVAL", "持续加速、地图逐步缩小，考验生存能力", COLOR_NEON_CYAN
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Skin:
+    """一套完整配色：蛇身 / 食物 / 棋盘主题一起切换。"""
+
+    code: str
+    name: str
+    english: str
+    head: Color
+    body: Color
+    body_alt: Color
+    food: Color
+    food_hi: Color
+    board: Color
+    grid: Color
+
+
+SKINS: Tuple[Skin, ...] = (
+    Skin("neon", "霓虹青绿", "NEON", COLOR_HEAD, COLOR_BODY, COLOR_BODY_ALT,
+         COLOR_FOOD, COLOR_FOOD_HILIGHT, COLOR_BOARD, COLOR_GRID),
+    Skin("glacier", "冰川蓝", "GLACIER", (226, 250, 255), (86, 181, 232),
+         (54, 134, 190), (255, 196, 92), (255, 236, 178), (8, 14, 28),
+         (24, 38, 58)),
+    Skin("ember", "熔岩橙", "EMBER", (255, 226, 178), (238, 126, 62),
+         (186, 78, 42), (255, 96, 158), (255, 190, 220), (22, 10, 12),
+         (52, 28, 30)),
+    Skin("toxic", "剧毒绿", "TOXIC", (226, 255, 186), (150, 214, 70),
+         (100, 158, 44), (255, 92, 92), (255, 188, 172), (10, 18, 10),
+         (28, 48, 28)),
+    Skin("candy", "糖果粉", "CANDY", (255, 226, 244), (244, 126, 190),
+         (196, 82, 146), (255, 212, 86), (255, 240, 176), (20, 10, 24),
+         (48, 28, 56)),
+    Skin("aurum", "黄金甲", "AURUM", (255, 244, 204), (226, 184, 72),
+         (172, 132, 42), (108, 220, 255), (190, 240, 255), (20, 16, 8),
+         (52, 44, 24)),
+)
+
+
+@dataclass(frozen=True)
+class DifficultyLevel:
+    label: str
+    initial_speed: int
+    speed_up_every: int
+    max_speed: int
+
+
+DIFFICULTIES: Tuple[DifficultyLevel, ...] = (
+    DifficultyLevel("轻松", 5, 8, 16),
+    DifficultyLevel("标准", 8, 5, 20),
+    DifficultyLevel("硬核", 12, 3, 26),
+)
+
+# 分辨率档位只改变格子像素尺寸，棋盘格数不变，玩法完全一致。
+RESOLUTIONS: Tuple[Tuple[int, str], ...] = (
+    (20, "紧凑 20px"), (24, "标准 24px"), (30, "放大 30px"),
+)
+
+# 速度微调直接叠加到难度档的初速上，避免改动分数加速规则。
+SPEED_BONUSES: Tuple[Tuple[int, str], ...] = (
+    (-2, "慢速 -2"), (0, "标准"), (2, "快速 +2"), (4, "极速 +4"),
+)
+
+# AI 难度与算法一一对应：普通=BFS 最短路，困难=A* 启发式，专家=哈密顿安全回路。
+AI_ALGORITHMS: Tuple[Tuple[str, str], ...] = (
+    ("BFS", "普通"), ("AStar", "困难"), ("Hamilton", "专家"),
+)
+
+REPLAY_SPEEDS: Tuple[int, ...] = (1, 2, 4)
+
+
+class Snake:
+    """蛇身与转向缓冲；用 deque 做 O(1) 头尾更新，维护空闲格集合。"""
+
+    def __init__(self, spawn: Cell, direction: Direction, max_buffered_turns: int) -> None:
         self.body: Deque[Cell] = deque([spawn])
         self.direction = direction
         self._max_buffered_turns = max_buffered_turns
@@ -204,167 +392,1403 @@ class Snake:
 
     @property
     def occupied(self) -> Set[Cell]:
-        """当前被蛇身占据的格子（只读语义，调用方不应修改）。"""
         return self._occupied
 
-    def queue_turn(self, new_direction: Direction) -> bool:
-        """缓冲一次转向；忽略重复方向、180° 反向与超长缓冲。
+    @property
+    def tail(self) -> Cell:
+        return self.body[-1]
 
-        以「队列末尾方向」而非当前方向为基准，保证连续两次合法转向
-        （如上 → 右 → 下）都能被接受，但绝不会立刻反向自杀。
-        """
-        last = self._turns[-1] if self._turns else self.direction
-        if new_direction is last or new_direction is last.opposite:
+    def queue_turn(self, new_direction: Direction) -> bool:
+        """缓冲转向：拒绝掉头与过长队列，以队尾方向判断避免连按 180° 自杀。"""
+        if not self._turns:
+            last = self.direction
+        else:
+            last = self._turns[-1]
+        if new_direction is last.opposite or new_direction is last:
             return False
-        if len(self._turns) >= self._max_buffered_turns:
+        if len(self._turns) >= self.max_buffered_turns:
             return False
         self._turns.append(new_direction)
         return True
 
-    def clear_turns(self) -> None:
-        """死亡、通关或重开时清空缓冲，避免上一局的按键泄漏到下一局。"""
-        self._turns.clear()
+    @property
+    def max_buffered_turns(self) -> int:
+        return self._max_buffered_turns
 
     def consume_turn(self) -> None:
-        """每个逻辑步最多消费一个转向。"""
         if self._turns:
             self.direction = self._turns.popleft()
+
+    def clear_turns(self) -> None:
+        self._turns.clear()
 
     def next_head(self) -> Cell:
         return self.direction.apply(self.head)
 
-    def body_collides(self, new_head: Cell, will_grow: bool) -> bool:
-        """是否撞到自身。
-
-        不增长时尾巴会在同一步移开，因此进入「原尾格」是合法的；
-        吃到食物时尾巴保留，必须检查全部蛇身。
-        """
-        if new_head not in self._occupied:
+    def body_collides(self, cell: Cell, will_grow: bool) -> bool:
+        """不增长时尾巴会在同一步移开，进入原尾格合法；增长时必须检查全部蛇身。"""
+        if cell not in self._occupied:
             return False
-        return will_grow or new_head != self.body[-1]
+        return will_grow or cell != self.tail
 
-    def move(self, new_head: Cell, will_grow: bool) -> None:
-        """前进一步；先释放尾格再占据头格，保证 new_head == 尾格时状态不丢失。"""
-        if not will_grow:
-            self._occupied.discard(self.body.pop())
+    def move(self, new_head: Cell, grow: bool) -> Optional[Cell]:
+        """前进一步；返回被释放的尾格（增长时返回 None）。"""
+        tail = None if grow else self.body[-1]
+        if not grow:
+            self._occupied.discard(tail)
+            self.body.pop()
         self.body.appendleft(new_head)
         self._occupied.add(new_head)
+        return tail
 
 
-class GameState(Enum):
-    """显式状态机：替代分散的 alive / win 布尔标记。"""
+class FoodKind(Enum):
+    NORMAL = auto()
+    GOLDEN = auto()
 
-    PLAYING = auto()
-    GAME_OVER = auto()
-    WON = auto()
+
+@dataclass(frozen=True)
+class Food:
+    """一块食物。TTL 为 None 表示常驻；黄金食物有倒计时。"""
+
+    cell: Cell
+    kind: FoodKind
+    score: int
+    ttl: Optional[float] = None
+
+
+class PowerUpKind(Enum):
+    SLOW = auto()    # 冰晶：减速
+    SPEED = auto()   # 闪电：加速
+    SHIELD = auto()  # 护盾：抵消一次死亡
+
+
+@dataclass(frozen=True)
+class PowerUp:
+    cell: Cell
+    kind: PowerUpKind
+    ttl: float
+
+
+class EffectManager:
+    """独立管理临时效果，避免把道具分支堆进 SnakeGame.step。"""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self._timers: Dict[PowerUpKind, float] = {}
+        self._shields = 0
+
+    def activate(self, kind: PowerUpKind) -> None:
+        if kind is PowerUpKind.SHIELD:
+            self._shields = min(3, self._shields + 1)
+        else:
+            self._timers[kind] = self.config.effect_duration
+
+    def advance(self, seconds: float) -> None:
+        """按逻辑时间推进；用列表复制键，避免遍历中改字典。"""
+        for kind in list(self._timers):
+            remaining = self._timers[kind] - seconds
+            if remaining <= 0.0:
+                del self._timers[kind]
+            else:
+                self._timers[kind] = remaining
+
+    def remaining(self, kind: PowerUpKind) -> float:
+        return self._timers.get(kind, 0.0)
+
+    def speed_multiplier(self) -> float:
+        if self._timers.get(PowerUpKind.SLOW, 0.0) > 0.0:
+            return self.config.slow_factor
+        if self._timers.get(PowerUpKind.SPEED, 0.0) > 0.0:
+            return self.config.fast_factor
+        return 1.0
+
+    def consume_shield(self) -> bool:
+        if self._shields <= 0:
+            return False
+        self._shields -= 1
+        return True
+
+    @property
+    def shields(self) -> int:
+        return self._shields
+
+    def active(self) -> List[Tuple[PowerUpKind, float]]:
+        """按剩余时间降序返回，供 HUD 稳定绘制。"""
+        items = [(kind, time_left) for kind, time_left in self._timers.items() if time_left > 0]
+        items.sort(key=lambda item: item[1], reverse=True)
+        return items
+
+    def clear(self) -> None:
+        self._timers.clear()
+        self._shields = 0
 
 
 @dataclass(frozen=True)
 class StepResult:
     """一个逻辑步的可观察结果，供反馈层使用，也便于断言测试。"""
 
-    ate_food: bool = False
     state: GameState = GameState.PLAYING
+    ate_food: bool = False
+    food_kind: Optional[FoodKind] = None
+    got_powerup: Optional[PowerUpKind] = None
+    shield_blocked: bool = False
+    food_expired: bool = False
+    time_up: bool = False
+    reason: str = ""
 
 
 class SnakeGame:
-    """纯规则层：不接触 pygame，可用固定输入序列做无头测试。
+    """规则层：不接触 pygame，可用固定输入序列做无头测试。
 
-    维护不变量 _free_cells = 全部格子 - 蛇身 - 食物格。用它做 O(1) 的
-    空闲格同步，食物生成只需一次随机选择，不会像「随机重试」那样在
-    棋盘接近填满时退化成死循环。
+    用 _free_cells 维护「全部格子 - 蛇身 - 食物 - 道具 - 障碍 - 危险区」，
+    生成时一次随机选择即可，不会在棋盘接近填满时退化成死循环。
     """
 
-    def __init__(self, config: Config, rng: Optional[random.Random] = None) -> None:
+    def __init__(self, config: Config, rng: Optional[random.Random] = None,
+                 seed: Optional[int] = None) -> None:
         self.config = config
-        self._rng = rng if rng is not None else random.Random()
-        self.reset()
+        self.seed = seed
+        self.rng = rng if rng is not None else (
+            random.Random(seed) if seed is not None else random.Random()
+        )
+        self.mode = GameMode.CLASSIC
+        self.difficulty = config.difficulty
+        self.state = GameState.MENU
+        self.ready_remaining = config.ready_seconds
+        self.high_score = 0
+        self._reset_round()
 
-    def reset(self) -> None:
-        """开始新一局：蛇、食物、分数、状态与输入缓冲全部归零。"""
+    # ---- 状态流转（截图 2） ----
+
+    def show_menu(self) -> None:
+        self.state = GameState.MENU
+
+    def open_settings(self) -> None:
+        self.state = GameState.SETTINGS
+
+    def close_settings(self) -> None:
+        self.state = GameState.MENU
+
+    def open_leaderboard(self) -> None:
+        self.state = GameState.LEADERBOARD
+
+    def close_leaderboard(self) -> None:
+        self.state = GameState.MENU
+
+    def open_achievements(self) -> None:
+        self.state = GameState.ACHIEVEMENTS
+
+    def close_achievements(self) -> None:
+        self.state = GameState.MENU
+
+    def open_skins(self) -> None:
+        self.state = GameState.SKINS
+
+    def close_skins(self) -> None:
+        self.state = GameState.MENU
+
+    def open_replays(self) -> None:
+        self.state = GameState.REPLAY
+
+    def close_replays(self) -> None:
+        self.state = GameState.MENU
+
+    def start(self, mode: GameMode, difficulty: Optional[int] = None,
+              seed: Optional[int] = None) -> None:
+        """开新局；seed 非空时重置随机源，保证录像可确定性重放。"""
+        self.mode = mode
+        if difficulty is not None:
+            self.difficulty = difficulty
+        if seed is not None:
+            self.seed = seed
+            self.rng = random.Random(seed)
+        self._reset_round()
+        self.state = GameState.READY
+        self.ready_remaining = self.config.ready_seconds
+
+    def begin(self) -> None:
+        if self.state is GameState.READY:
+            self.state = GameState.PLAYING
+
+    def pause(self) -> None:
+        if self.state is GameState.PLAYING:
+            self.state = GameState.PAUSED
+
+    def resume(self) -> None:
+        if self.state is GameState.PAUSED:
+            self.state = GameState.PLAYING
+
+    def restart(self) -> None:
+        """保留当前模式与难度重开一局。"""
+        self.start(self.mode, self.difficulty)
+
+    def to_menu(self) -> None:
+        self.state = GameState.MENU
+
+    def is_playing(self) -> bool:
+        return self.state is GameState.PLAYING
+
+    def is_over(self) -> bool:
+        return self.state in (GameState.GAME_OVER, GameState.WON)
+
+    def is_ui_state(self) -> bool:
+        return self.state in (
+            GameState.MENU, GameState.SETTINGS, GameState.LEADERBOARD,
+            GameState.ACHIEVEMENTS, GameState.SKINS, GameState.REPLAY,
+            GameState.PAUSED, GameState.GAME_OVER, GameState.WON,
+        )
+
+    # ---- 回合初始化 ----
+
+    def _reset_round(self) -> None:
+        level = DIFFICULTIES[max(0, min(self.difficulty, len(DIFFICULTIES) - 1))]
+        self._initial_speed = level.initial_speed
+        self._speed_up_every = level.speed_up_every
+        self._max_speed = level.max_speed
+
         spawn = (self.config.grid_width // 2, self.config.grid_height // 2)
         self.snake = Snake(
-            spawn=spawn,
-            direction=Direction.RIGHT,
-            max_buffered_turns=self.config.max_buffered_turns,
+            spawn, Direction.RIGHT, self.config.max_buffered_turns
         )
         self._free_cells: Set[Cell] = {
             (x, y)
             for x in range(self.config.grid_width)
             for y in range(self.config.grid_height)
         } - set(self.snake.body)
+
+        self.obstacles: Set[Cell] = set()
+        if self.mode is GameMode.CHALLENGE:
+            self._generate_obstacles()
+
+        self.danger_margin = 0
         self.score = 0
-        self.state = GameState.PLAYING
-        self.food: Optional[Cell] = self._spawn_food()
+        self.step_count = 0       # 录像按逻辑步编号，而非渲染帧
+        self.elapsed = 0.0
+        self.food_eaten = 0
+        self.shield_blocks = 0     # 本局护盾抵挡次数（成就判定用）
+        self.death_reason = ""
+        self.effects = EffectManager(self.config)
+        self.time_left: Optional[float] = (
+            self.config.time_attack_seconds if self.mode is GameMode.TIME_ATTACK else None
+        )
+        self._next_powerup_at = self.config.powerup_spawn_every
+        self.food = self._spawn_food()
+        self.powerup: Optional[PowerUp] = None
+        self._sync_danger_cells()
+
+    def _generate_obstacles(self) -> None:
+        """障碍避开出生点附近，且只在距边界至少一格处生成。"""
+        width, height = self.config.grid_width, self.config.grid_height
+        sx, sy = width // 2, height // 2
+        candidates = sorted(
+            cell for cell in self._free_cells
+            if abs(cell[0] - sx) + abs(cell[1] - sy) > 5
+            and 1 <= cell[0] < width - 1 and 1 <= cell[1] < height - 1
+        )
+        count = min(22, len(candidates) // 5)
+        if count <= 0:
+            return
+        for cell in self.rng.sample(candidates, count):
+            self.obstacles.add(cell)
+            self._free_cells.discard(cell)
+
+    def _spawn_food(self, kind: Optional[FoodKind] = None) -> Optional[Food]:
+        if not self._free_cells:
+            return None
+        cell = self.rng.choice(sorted(self._free_cells))
+        self._free_cells.discard(cell)
+        if kind is None:
+            kind = (
+                FoodKind.GOLDEN
+                if self.rng.random() < self.config.golden_chance
+                else FoodKind.NORMAL
+            )
+        if kind is FoodKind.GOLDEN:
+            return Food(cell, kind, self.config.golden_score, self.config.golden_ttl)
+        return Food(cell, kind, self.config.score_per_food)
+
+    def _spawn_powerup(self) -> None:
+        if self.powerup is not None or not self._free_cells:
+            return
+        cell = self.rng.choice(sorted(self._free_cells))
+        self._free_cells.discard(cell)
+        kind = self.rng.choice(list(PowerUpKind))
+        self.powerup = PowerUp(cell, kind, self.config.powerup_ttl)
+
+    def _in_danger(self, cell: Cell) -> bool:
+        margin = self.danger_margin
+        if margin <= 0:
+            return False
+        x, y = cell
+        return (
+            x < margin or y < margin
+            or x >= self.config.grid_width - margin
+            or y >= self.config.grid_height - margin
+        )
+
+    def _sync_danger_cells(self) -> None:
+        """把危险区格子从空闲集合中移除；用 list 复制避免遍历中修改。"""
+        if self.danger_margin <= 0:
+            return
+        for cell in list(self._free_cells):
+            if self._in_danger(cell):
+                self._free_cells.discard(cell)
+
+    def _shrink(self) -> None:
+        """生存模式：危险区向内收缩一格，并回收落在其中的食物。"""
+        max_margin = min(self.config.grid_width, self.config.grid_height) // 2 - 3
+        if self.danger_margin >= max_margin:
+            return
+        self.danger_margin += 1
+        self._sync_danger_cells()
+        if self.food is not None and self._in_danger(self.food.cell):
+            self._free_cells.add(self.food.cell)
+            self.food = self._spawn_food()
+
+    # ---- 规则推进 ----
 
     @property
-    def move_fps(self) -> int:
-        """当前每秒移动格数：随分数递增，封顶 max_speed。"""
-        return min(
-            self.config.initial_speed + self.score // self.config.speed_up_every,
-            self.config.max_speed,
+    def move_fps(self) -> float:
+        """每秒移动格数：分数递增 + 生存模式收缩加成 - 道具修正。"""
+        base = min(
+            self._initial_speed + self.config.speed_bonus
+            + self.score // self._speed_up_every,
+            self._max_speed,
         )
+        speed = base * self.effects.speed_multiplier()
+        if self.mode is GameMode.SURVIVAL:
+            speed += self.danger_margin * 0.35
+        return round(max(2.0, min(speed, self._max_speed * 1.6)), 2)
 
     @property
     def move_interval(self) -> float:
-        """当前一个逻辑步的时长（秒）。"""
         return 1.0 / self.move_fps
 
     def queue_turn(self, direction: Direction) -> bool:
-        """输入层的唯一入口；非游戏状态不接受转向。"""
         if self.state is not GameState.PLAYING:
             return False
         return self.snake.queue_turn(direction)
 
-    def _spawn_food(self) -> Optional[Cell]:
-        """从空闲格中等概率取一格；无空闲格时返回 None（棋盘已填满 → 通关）。"""
-        if not self._free_cells:
-            return None
-        cell = self._rng.choice(tuple(self._free_cells))
-        self._free_cells.discard(cell)
-        return cell
-
-    def _is_out_of_bounds(self, cell: Cell) -> bool:
+    def _death_reason(self, cell: Cell, will_grow: bool) -> str:
         x, y = cell
-        return not (0 <= x < self.config.grid_width and 0 <= y < self.config.grid_height)
+        if not (0 <= x < self.config.grid_width and 0 <= y < self.config.grid_height):
+            return "撞上边界"
+        if self._in_danger(cell):
+            return "进入危险区"
+        if cell in self.obstacles:
+            return "撞上障碍"
+        if cell in self.snake.occupied:
+            return "咬到自己"
+        return "游戏结束"
 
     def step(self) -> StepResult:
         """推进一个逻辑步（一格移动）。非 PLAYING 时为空操作。"""
         if self.state is not GameState.PLAYING:
             return StepResult(state=self.state)
 
+        interval = self.move_interval
+        self.step_count += 1
+        self.elapsed += interval
+        self.effects.advance(interval)
+
+        # 限时模式：时间到立即结算，本步不再移动
+        if self.time_left is not None:
+            self.time_left = max(0.0, self.time_left - interval)
+            if self.time_left <= 0.0:
+                self.state = GameState.GAME_OVER
+                self.death_reason = "时间到"
+                self.snake.clear_turns()
+                return StepResult(state=self.state, time_up=True, reason="时间到")
+
+        # 黄金食物限时：过期后换成普通食物
+        expired = False
+        if self.food is not None and self.food.ttl is not None:
+            remaining = self.food.ttl - interval
+            if remaining <= 0.0:
+                self._free_cells.add(self.food.cell)
+                self.food = self._spawn_food(FoodKind.NORMAL)
+                expired = True
+            else:
+                self.food = replace(self.food, ttl=remaining)
+
+        # 道具过期归还空闲格
+        if self.powerup is not None:
+            remaining = self.powerup.ttl - interval
+            if remaining <= 0.0:
+                self._free_cells.add(self.powerup.cell)
+                self.powerup = None
+            else:
+                self.powerup = replace(self.powerup, ttl=remaining)
+
         self.snake.consume_turn()
         new_head = self.snake.next_head()
-        will_grow = new_head == self.food
+        will_grow = self.food is not None and new_head == self.food.cell
 
-        # 先判碰撞再移动，死亡时不改变棋盘状态
-        if self._is_out_of_bounds(new_head) or self.snake.body_collides(new_head, will_grow):
+        hit = (
+            self._out_of_bounds(new_head)
+            or new_head in self.obstacles
+            or self._in_danger(new_head)
+            or self.snake.body_collides(new_head, will_grow)
+        )
+        if hit:
+            if self.effects.consume_shield():
+                self.shield_blocks += 1
+                self.snake.clear_turns()
+                return StepResult(shield_blocked=True, reason="护盾抵挡")
             self.state = GameState.GAME_OVER
+            self.death_reason = self._death_reason(new_head, will_grow)
             self.snake.clear_turns()
-            return StepResult(state=self.state)
+            return StepResult(state=self.state, reason=self.death_reason)
 
-        # 空闲格与蛇身同步：先归还尾格、再占据头格。
-        # 若 new_head 恰为原尾格，这个顺序保证它最终仍被标记为「已占据」。
-        tail = self.snake.body[-1] if not will_grow else None
-        self.snake.move(new_head, will_grow)
+        # 空闲格同步：先归还尾格再占据头格，new_head == 尾格时也不会丢格
+        tail = self.snake.move(new_head, will_grow)
         if tail is not None:
             self._free_cells.add(tail)
         self._free_cells.discard(new_head)
+        self._sync_danger_cells()
 
-        if not will_grow:
-            return StepResult()
+        result = StepResult(ate_food=will_grow, food_expired=expired)
 
-        self.score += self.config.score_per_food
-        self.food = self._spawn_food()
-        if self.food is None:
-            self.state = GameState.WON
-            self.snake.clear_turns()
-        return StepResult(ate_food=True, state=self.state)
+        if will_grow and self.food is not None:
+            kind = self.food.kind
+            self.score += self.food.score
+            self.food_eaten += 1
+            result = replace(result, food_kind=kind)
+
+            if kind is FoodKind.GOLDEN and self.time_left is not None:
+                self.time_left = min(
+                    self.config.time_attack_seconds + 20.0,
+                    self.time_left + self.config.time_bonus_golden,
+                )
+            if (
+                self.mode is GameMode.SURVIVAL
+                and self.food_eaten % self.config.survival_shrink_every == 0
+            ):
+                self._shrink()
+            if self.food_eaten >= self._next_powerup_at:
+                self._spawn_powerup()
+                self._next_powerup_at += self.config.powerup_spawn_every
+
+            self.food = self._spawn_food()
+            if self.food is None:
+                self.state = GameState.WON
+                self.snake.clear_turns()
+                return replace(result, state=self.state)
+
+        if self.powerup is not None and new_head == self.powerup.cell:
+            kind = self.powerup.kind
+            self.effects.activate(kind)
+            self.powerup = None
+            result = replace(result, got_powerup=kind)
+
+        return result
+
+    def _out_of_bounds(self, cell: Cell) -> bool:
+        x, y = cell
+        return not (0 <= x < self.config.grid_width and 0 <= y < self.config.grid_height)
+
+
+# ========== AI 层：寻路 / 安全评估（不依赖 pygame，可无头验证） ==========
+
+@dataclass
+class AiStatus:
+    """AI 的可观察状态，供 HUD、演示模式与测试断言共用。"""
+
+    algorithm: str = "BFS"
+    status: str = "待机"       # 待机 / 跟随路径 / 重新规划 / 受阻-绕行 / 无目标
+    target: Optional[Cell] = None
+    path_length: int = 0
+    nodes_explored: int = 0
+    replans: int = 0
+    path: Tuple[Cell, ...] = ()
+    explored: Tuple[Cell, ...] = ()
+
+
+class PathFinder:
+    """规则层寻路器：BFS / A* / 哈密顿安全回路，目标默认当前食物。"""
+
+    OFFSETS: Tuple[Tuple[int, int, Direction], ...] = (
+        (0, -1, Direction.UP), (0, 1, Direction.DOWN),
+        (-1, 0, Direction.LEFT), (1, 0, Direction.RIGHT),
+    )
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self._cycle: Optional[List[Cell]] = None
+        self._cycle_valid = False
+
+    def passable(self, game: SnakeGame, cell: Cell) -> bool:
+        """边界 / 障碍 / 危险区 / 蛇身都视为不可走；保守地把尾格也挡住。"""
+        return not (
+            game._out_of_bounds(cell)
+            or cell in game.obstacles
+            or game._in_danger(cell)
+            or cell in game.snake.occupied
+        )
+
+    def neighbors(self, cell: Cell):
+        for dx, dy, direction in self.OFFSETS:
+            yield direction, (cell[0] + dx, cell[1] + dy)
+
+    @staticmethod
+    def _reconstruct(came: Dict[Cell, Optional[Cell]], target: Cell) -> List[Cell]:
+        path = [target]
+        while came[path[-1]] is not None:
+            path.append(came[path[-1]])  # type: ignore[arg-type]
+        path.reverse()
+        return path
+
+    def bfs(self, game: SnakeGame, start: Cell,
+            target: Cell) -> Tuple[List[Cell], Set[Cell]]:
+        queue: Deque[Cell] = deque([start])
+        came: Dict[Cell, Optional[Cell]] = {start: None}
+        while queue:
+            cell = queue.popleft()
+            if cell == target:
+                return self._reconstruct(came, target), set(came)
+            for _, neighbor in self.neighbors(cell):
+                if neighbor in came or not self.passable(game, neighbor):
+                    continue
+                came[neighbor] = cell
+                queue.append(neighbor)
+        return [], set(came)
+
+    def astar(self, game: SnakeGame, start: Cell,
+              target: Cell) -> Tuple[List[Cell], Set[Cell]]:
+        counter = 0
+        heap: List[Tuple[int, int, Cell]] = []
+        came: Dict[Cell, Optional[Cell]] = {start: None}
+        g_score: Dict[Cell, int] = {start: 0}
+        heapq.heappush(heap, (self._heuristic(start, target), counter, start))
+        while heap:
+            _, _, cell = heapq.heappop(heap)
+            if cell == target:
+                return self._reconstruct(came, target), set(g_score)
+            for _, neighbor in self.neighbors(cell):
+                if not self.passable(game, neighbor):
+                    continue
+                tentative = g_score[cell] + 1
+                if tentative >= g_score.get(neighbor, 1 << 30):
+                    continue
+                came[neighbor] = cell
+                g_score[neighbor] = tentative
+                counter += 1
+                heapq.heappush(
+                    heap, (tentative + self._heuristic(neighbor, target),
+                           counter, neighbor)
+                )
+        return [], set(g_score)
+
+    @staticmethod
+    def _heuristic(cell: Cell, target: Cell) -> int:
+        return abs(cell[0] - target[0]) + abs(cell[1] - target[1])
+
+    def _build_cycle(self) -> bool:
+        """构造覆盖整盘的安全回路（高度需为偶数，否则退回 A*）。"""
+        width, height = self.config.grid_width, self.config.grid_height
+        if height < 2 or height % 2 != 0 or width < 2:
+            self._cycle, self._cycle_valid = None, False
+            return False
+        cycle: List[Cell] = [(0, 0)]
+        cycle.extend((x, 0) for x in range(1, width))
+        for y in range(1, height):
+            xs = range(width - 1, 0, -1) if y % 2 else range(1, width)
+            cycle.extend((x, y) for x in xs)
+        cycle.extend((0, y) for y in range(height - 1, 0, -1))
+        # 校验闭合性与覆盖度，避免配置变化时产生非法回路
+        ordered = cycle + [cycle[0]]
+        valid = len(cycle) == width * height and all(
+            self._heuristic(ordered[i], ordered[i + 1]) == 1
+            for i in range(len(cycle))
+        )
+        self._cycle, self._cycle_valid = cycle, valid
+        return valid
+
+    def hamilton(self, game: SnakeGame, start: Cell,
+                 target: Cell) -> Tuple[List[Cell], Set[Cell]]:
+        if self._cycle is None and not self._build_cycle():
+            return [], set()
+        if not self._cycle_valid or self._cycle is None:
+            return [], set()
+        cycle = self._cycle
+        index = {cell: i for i, cell in enumerate(cycle)}
+        if start not in index or target not in index:
+            return [], set()
+        total = len(cycle)
+        current = index[start]
+        goal = index[target]
+        distance = (goal - current) % total
+        # 回路上只要有阻断点就放弃该策略，交给上层改用 A* 重新规划
+        for offset in range(1, distance + 1):
+            cell = cycle[(current + offset) % total]
+            if not self.passable(game, cell):
+                return [], set(cycle)
+        path = [cycle[(current + offset) % total] for offset in range(distance + 1)]
+        return path, set(cycle)
+
+    def tail_reachable(self, game: SnakeGame, new_head: Cell) -> bool:
+        """走一步后是否仍能到达尾格；防止把蛇身困死在自己围出的空间里。"""
+        body = list(game.snake.body)
+        if len(body) <= 2:
+            return True
+        tail = body[-1]
+        blocked = set(body[:-1])
+        blocked.discard(new_head)
+        queue: Deque[Cell] = deque([new_head])
+        seen = {new_head}
+        while queue:
+            cell = queue.popleft()
+            if cell == tail:
+                return True
+            for _, neighbor in self.neighbors(cell):
+                if neighbor in seen or neighbor in blocked:
+                    continue
+                # 尾格在同一步会腾空，是合法逃生目标，不能被 passable 一概挡住
+                if neighbor != tail and not self.passable(game, neighbor):
+                    continue
+                seen.add(neighbor)
+                queue.append(neighbor)
+        return False
+
+    def direction_to(self, start: Cell, target: Cell) -> Optional[Direction]:
+        for dx, dy, direction in self.OFFSETS:
+            if (start[0] + dx, start[1] + dy) == target:
+                return direction
+        return None
+
+    def safe_direction(self, game: SnakeGame, path: Sequence[Cell]) -> Optional[Direction]:
+        """沿路径选取第一步；若安全评估不通过则尝试其余安全邻居。"""
+        head = game.snake.head
+        candidates: List[Cell] = []
+        if path and len(path) > 1:
+            candidates.append(path[1])
+        for _, neighbor in self.neighbors(head):
+            if neighbor not in candidates:
+                candidates.append(neighbor)
+        for cell in candidates:
+            direction = self.direction_to(head, cell)
+            # 规则层的转向缓冲一律拒绝反向，与蛇长无关；AI 必须提前绕行
+            if direction is game.snake.direction.opposite:
+                continue
+            growing = game.food is not None and cell == game.food.cell
+            if not self.passable(game, cell) and not (
+                cell in game.snake.occupied and cell == game.snake.tail
+                and not growing
+            ):
+                continue
+            if not self.tail_reachable(game, cell):
+                continue
+            return direction
+        return None
+
+    def fallback(self, game: SnakeGame) -> Optional[Direction]:
+        """无可达路径时的兜底：选安全且周围空位最多的方向拖延并等待重规划。"""
+        head = game.snake.head
+        best: Optional[Tuple[int, int, Direction]] = None
+        for direction, neighbor in self.neighbors(head):
+            if direction is game.snake.direction.opposite:
+                continue
+            growing = game.food is not None and neighbor == game.food.cell
+            if not self.passable(game, neighbor) and not (
+                neighbor in game.snake.occupied and neighbor == game.snake.tail
+                and not growing
+            ):
+                continue
+            if not self.tail_reachable(game, neighbor):
+                continue
+            freedom = sum(
+                1 for _, cell in self.neighbors(neighbor)
+                if self.passable(game, cell)
+            )
+            score = -freedom
+            if best is None or score < best[0]:
+                best = (score, neighbor[0] + neighbor[1], direction)
+        return best[2] if best is not None else None
+
+
+class AiController:
+    """按难度选择算法，跟踪目标变化，并输出状态反馈。"""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.finder = PathFinder(config)
+        self.status = AiStatus()
+        self._target: Optional[Cell] = None
+        self._path: Tuple[Cell, ...] = ()
+
+    def reset(self) -> None:
+        self.status = AiStatus()
+        self._target = None
+        self._path = ()
+
+    def decide(self, game: SnakeGame) -> Optional[Direction]:
+        if game.state is not GameState.PLAYING:
+            return None
+        target = game.food.cell if game.food is not None else None
+        if target is None:
+            self.status = AiStatus(status="无目标", replans=self.status.replans)
+            return None
+
+        index = max(0, min(len(AI_ALGORITHMS) - 1, self.config.ai_difficulty))
+        algorithm = AI_ALGORITHMS[index][0]
+        replan = self._target != target or not self._path \
+            or self.status.status.startswith("受阻")
+        self._target = target
+
+        if algorithm == "Hamilton":
+            path, explored = self.finder.hamilton(game, game.snake.head, target)
+            if not path:
+                path, explored = self.finder.astar(game, game.snake.head, target)
+                algorithm = "AStar*"
+        elif algorithm == "AStar":
+            path, explored = self.finder.astar(game, game.snake.head, target)
+        else:
+            path, explored = self.finder.bfs(game, game.snake.head, target)
+
+        direction = self.finder.safe_direction(game, path) if path else None
+        if direction is None:
+            direction = self.finder.fallback(game)
+            label = "受阻-绕行"
+        else:
+            label = "重新规划" if replan else "跟随路径"
+
+        self._path = tuple(path)
+        self.status = AiStatus(
+            algorithm=algorithm,
+            status=label,
+            target=target,
+            path_length=max(0, len(path) - 1),
+            nodes_explored=len(explored),
+            replans=self.status.replans + (1 if replan else 0),
+            path=tuple(path),
+            explored=tuple(sorted(explored)) if self.config.ai_show_search else (),
+        )
+        return direction
+
+
+# ========== 数据层：设置与排行榜（JSON，路径相对脚本，不硬编码盘符） ==========
+
+class JsonStore:
+    """单文件 JSON 存储：读写失败时降级为空字典/无操作，不抛出到 UI 层。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> Dict[str, object]:
+        try:
+            with self.path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save(self, data: Dict[str, object]) -> bool:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+            return True
+        except OSError:
+            return False
+
+
+class SqliteStore:
+    """SQLite 持久化：成绩、成就、统计共用同一个数据库文件。
+
+    连接失败时降级为只读空库（conn=None），上层逻辑仍能正常游玩，
+    不会把数据库异常抛到 UI 层。
+    """
+
+    SCHEMA = (
+        """CREATE TABLE IF NOT EXISTS player_records (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               player_name TEXT NOT NULL DEFAULT 'PLAYER',
+               score INTEGER NOT NULL,
+               duration REAL NOT NULL,
+               game_mode TEXT NOT NULL,
+               created_at TEXT NOT NULL
+           )""",
+        "CREATE INDEX IF NOT EXISTS idx_records_mode_score "
+        "ON player_records(game_mode, score DESC, id ASC)",
+        """CREATE TABLE IF NOT EXISTS achievements (
+               code TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               description TEXT NOT NULL,
+               unlocked_at TEXT
+           )""",
+        "CREATE TABLE IF NOT EXISTS stats (key TEXT PRIMARY KEY, value REAL NOT NULL)",
+        """CREATE TABLE IF NOT EXISTS replays (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               seed INTEGER,
+               score INTEGER NOT NULL,
+               duration REAL NOT NULL,
+               steps INTEGER NOT NULL,
+               actions TEXT NOT NULL,
+               mode TEXT NOT NULL,
+               difficulty INTEGER NOT NULL,
+               speed_bonus INTEGER NOT NULL,
+               rule_version TEXT NOT NULL,
+               player_name TEXT NOT NULL,
+               control_mode TEXT NOT NULL,
+               won INTEGER NOT NULL,
+               created_at TEXT NOT NULL
+           )""",
+        "CREATE INDEX IF NOT EXISTS idx_replays_created ON replays(id DESC)",
+    )
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.conn: Optional[sqlite3.Connection] = None
+        self.error = ""
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(str(path), timeout=3.0)
+            with self.conn:
+                for statement in self.SCHEMA:
+                    self.conn.execute(statement)
+        except (sqlite3.Error, OSError) as exc:
+            self.error = str(exc)
+            self.conn = None
+
+    def query(self, sql: str, params: Sequence[object] = ()) -> List[Tuple[object, ...]]:
+        if self.conn is None:
+            return []
+        try:
+            return self.conn.execute(sql, tuple(params)).fetchall()
+        except sqlite3.Error:
+            return []
+
+    def execute(self, sql: str, params: Sequence[object] = ()) -> bool:
+        if self.conn is None:
+            return False
+        try:
+            with self.conn:
+                self.conn.execute(sql, tuple(params))
+            return True
+        except sqlite3.Error:
+            return False
+
+    def insert(self, sql: str, params: Sequence[object] = ()) -> int:
+        """写入并返回自增主键；失败返回 0。"""
+        if self.conn is None:
+            return 0
+        try:
+            with self.conn:
+                cursor = self.conn.execute(sql, tuple(params))
+            return int(cursor.lastrowid or 0)
+        except sqlite3.Error:
+            return 0
+
+    def close(self) -> None:
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+
+@dataclass(frozen=True)
+class AchievementDef:
+    code: str
+    name: str
+    description: str
+
+
+ACHIEVEMENTS: Tuple[AchievementDef, ...] = (
+    AchievementDef("first_food", "初次品尝", "吃到第一块食物"),
+    AchievementDef("score_100", "百分达人", "单局首次达到 100 分"),
+    AchievementDef("length_50", "长蛇入阵", "蛇身长度达到 50 节"),
+    AchievementDef("classic_500", "经典五百", "经典模式单局达到 500 分"),
+    AchievementDef("combo_10", "十连不辍", "单局连续吃到 10 块食物"),
+    AchievementDef("no_death", "无伤挑战", "限时模式零死亡完成挑战"),
+)
+
+
+class AchievementSystem:
+    """成就判定与统计；规则层只提供可观察数据，不接触数据库。"""
+
+    def __init__(self, store: SqliteStore) -> None:
+        self.store = store
+        self.unlocked: Dict[str, str] = {}
+        self.newly_unlocked: List[AchievementDef] = []
+        for code, unlocked_at in store.query(
+            "SELECT code, unlocked_at FROM achievements "
+            "WHERE unlocked_at IS NOT NULL"
+        ):
+            self.unlocked[str(code)] = str(unlocked_at)
+
+    @staticmethod
+    def definition(code: str) -> Optional[AchievementDef]:
+        return next((item for item in ACHIEVEMENTS if item.code == code), None)
+
+    def has(self, code: str) -> bool:
+        return code in self.unlocked
+
+    def unlock(self, code: str) -> Optional[AchievementDef]:
+        """写入成就；已在库里则返回 None。"""
+        if code in self.unlocked:
+            return None
+        definition = self.definition(code)
+        if definition is None:
+            return None
+        unlocked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ok = self.store.execute(
+            "INSERT OR REPLACE INTO achievements(code, name, description, unlocked_at) "
+            "VALUES (?, ?, ?, ?)",
+            (code, definition.name, definition.description, unlocked_at),
+        )
+        if not ok:
+            return None
+        self.unlocked[code] = unlocked_at
+        self.newly_unlocked.append(definition)
+        return definition
+
+    def check(self, game: SnakeGame, at_end: bool = False) -> List[AchievementDef]:
+        """一局中被反复调用；返回本次新解锁的成就列表。"""
+        before = len(self.newly_unlocked)
+        if game.food_eaten >= 1:
+            self.unlock("first_food")
+        if game.score >= 100:
+            self.unlock("score_100")
+        if len(game.snake.body) >= 50:
+            self.unlock("length_50")
+        if game.mode is GameMode.CLASSIC and game.score >= 500:
+            self.unlock("classic_500")
+        if game.food_eaten >= 10:
+            self.unlock("combo_10")
+        if (
+            at_end and game.mode is GameMode.TIME_ATTACK
+            and game.death_reason == "时间到" and game.shield_blocks == 0
+        ):
+            self.unlock("no_death")
+        return self.newly_unlocked[before:]
+
+    def record_end(self, game: SnakeGame) -> None:
+        """累计统计：总局数、累计食物、最佳分数、最佳生存时间。"""
+        self.store.execute(
+            "INSERT INTO stats(key, value) VALUES ('games_played', 1) "
+            "ON CONFLICT(key) DO UPDATE SET value = value + 1"
+        )
+        self.store.execute(
+            "INSERT INTO stats(key, value) VALUES ('total_score', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = value + excluded.value",
+            (float(game.score),),
+        )
+        self.store.execute(
+            "INSERT INTO stats(key, value) VALUES ('total_foods', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = value + excluded.value",
+            (int(game.food_eaten),),
+        )
+        for key, value in (
+            ("best_score", float(game.score)),
+            ("best_survival", float(game.elapsed)),
+        ):
+            self.store.execute(
+                "INSERT INTO stats(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+                (key, value),
+            )
+
+    def summary(self) -> Dict[str, float]:
+        rows = self.store.query("SELECT key, value FROM stats")
+        data = {str(key): float(value) for key, value in rows}
+        for key in ("games_played", "total_foods", "best_score", "best_survival"):
+            data.setdefault(key, 0.0)
+        if data["games_played"] > 0:
+            # 平均得分由累计分数推导；stats 中单独维护 total_score
+            data["avg_score"] = data.get("total_score", 0.0) / data["games_played"]
+        else:
+            data["avg_score"] = 0.0
+        return data
+
+    def clear_new(self) -> None:
+        self.newly_unlocked.clear()
+
+
+class Leaderboard:
+    """每种模式保留前 5 名；SQLite 持久化，兼容旧 JSON 存储与数据迁移。"""
+
+    MAX_RECORDS = 5
+
+    def __init__(self, store) -> None:
+        self.store = store
+        self._sqlite = isinstance(store, SqliteStore) and store.conn is not None
+        self.data: Dict[str, object] = {}
+        if not self._sqlite and isinstance(store, JsonStore):
+            self.data = store.load()
+
+    @staticmethod
+    def _key(mode: GameMode) -> str:
+        return mode.name.lower()
+
+    @staticmethod
+    def _date(value: object) -> str:
+        text = str(value or "")
+        return text[:16]
+
+    def records(self, mode: GameMode) -> List[Dict[str, object]]:
+        key = self._key(mode)
+        if self._sqlite:
+            rows = self.store.query(
+                "SELECT player_name, score, duration, created_at FROM player_records "
+                "WHERE game_mode = ? ORDER BY score DESC, duration ASC, id ASC LIMIT ?",
+                (key, self.MAX_RECORDS),
+            )
+            return [
+                {
+                    "player_name": str(row[0]),
+                    "score": int(row[1]),
+                    "duration": float(row[2]),
+                    "date": self._date(row[3]),
+                }
+                for row in rows
+            ]
+        raw = self.data.get(key, [])
+        if not isinstance(raw, list):
+            return []
+        items = [item for item in raw if isinstance(item, dict)]
+        items.sort(key=lambda item: int(item.get("score", 0)), reverse=True)
+        return items[:self.MAX_RECORDS]
+
+    def best(self, mode: GameMode) -> int:
+        if self._sqlite:
+            rows = self.store.query(
+                "SELECT MAX(score) FROM player_records WHERE game_mode = ?",
+                (self._key(mode),),
+            )
+            return int(rows[0][0] or 0) if rows else 0
+        records = self.records(mode)
+        return int(records[0].get("score", 0)) if records else 0
+
+    def submit(self, mode: GameMode, score: int, duration: float,
+               player_name: str = "PLAYER") -> Tuple[bool, int]:
+        """写入一条成绩；返回 (是否刷新最高纪录, 本次排名)。"""
+        key = self._key(mode)
+        previous_best = self.best(mode)
+        duration = round(float(duration), 1)
+        if self._sqlite:
+            self.store.execute(
+                "INSERT INTO player_records(player_name, score, duration, game_mode, "
+                "created_at) VALUES (?, ?, ?, ?, ?)",
+                (player_name or "PLAYER", int(score), duration, key,
+                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            )
+            rows = self.store.query(
+                "SELECT id, score FROM player_records WHERE game_mode = ? "
+                "ORDER BY score DESC, duration ASC, id ASC",
+                (key,),
+            )
+            for row in rows[self.MAX_RECORDS:]:
+                self.store.execute("DELETE FROM player_records WHERE id = ?", (row[0],))
+            rank = 0
+            for index, row in enumerate(rows[:self.MAX_RECORDS]):
+                if int(row[1]) == int(score):
+                    rank = index + 1
+                    break
+            return score > previous_best, rank
+
+        raw = self.data.get(key)
+        items: List[Dict[str, object]] = []
+        if isinstance(raw, list):
+            items = [item for item in raw if isinstance(item, dict)]
+        record: Dict[str, object] = {
+            "score": score,
+            "duration": duration,
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "player_name": player_name or "PLAYER",
+        }
+        items.append(record)
+        items.sort(key=lambda item: int(item.get("score", 0)), reverse=True)
+        del items[self.MAX_RECORDS:]
+        self.data[key] = items
+        if isinstance(self.store, JsonStore):
+            self.store.save(self.data)
+        rank = 0
+        for index, item in enumerate(items):
+            if item is record:
+                rank = index + 1
+                break
+        return score > previous_best, rank
+
+    def migrate_from_json(self, path: Path) -> int:
+        """首次启动时把旧 snake_data.json 的成绩导入 SQLite，不删除原文件。"""
+        if not self._sqlite or not path.is_file():
+            return 0
+        if self.store.query("SELECT COUNT(*) FROM player_records")[0][0]:
+            return 0
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                legacy = json.load(handle)
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(legacy, dict):
+            return 0
+        migrated = 0
+        for mode in GameMode:
+            raw = legacy.get(self._key(mode), [])
+            if not isinstance(raw, list):
+                continue
+            for item in raw[:self.MAX_RECORDS]:
+                if not isinstance(item, dict):
+                    continue
+                ok = self.store.execute(
+                    "INSERT INTO player_records(player_name, score, duration, "
+                    "game_mode, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        "PLAYER", int(item.get("score", 0)),
+                        round(float(item.get("duration", 0.0)), 1),
+                        self._key(mode),
+                        f"{self._date(item.get('date'))}:00",
+                    ),
+                )
+                migrated += 1 if ok else 0
+        return migrated
+
+
+class SettingsStore:
+    """设置持久化；通过 apply_to 把数值写回 Config。"""
+
+    DEFAULTS: Dict[str, object] = {
+        "master_volume": 0.80,
+        "sfx_volume": 0.85,
+        "show_glow": True,
+        "show_grid": True,
+        "key_scheme": 0,
+        "difficulty": 1,
+        "speed_bonus": 0,
+        "resolution_index": 1,
+        "show_particles": True,
+        "reduce_motion": False,
+        "skin": "neon",
+        "player_name": "PLAYER",
+        "control_mode": "player",
+        "ai_difficulty": 0,
+        "ai_show_search": False,
+        "auto_record": True,
+        "replay_speed": 1,
+    }
+
+    def __init__(self, store: JsonStore) -> None:
+        self.store = store
+        self.data: Dict[str, object] = dict(self.DEFAULTS)
+        loaded = store.load()
+        for key, default in self.DEFAULTS.items():
+            value = loaded.get(key)
+            if type(value) is type(default):
+                self.data[key] = value
+        # 越界配置回退到默认值，避免旧档位索引导致 IndexError
+        self.data["speed_bonus"] = self._closest(
+            int(self.data["speed_bonus"]), [item[0] for item in SPEED_BONUSES], 0
+        )
+        self.data["resolution_index"] = max(
+            0, min(len(RESOLUTIONS) - 1, int(self.data["resolution_index"]))
+        )
+        if not any(skin.code == self.data["skin"] for skin in SKINS):
+            self.data["skin"] = "neon"
+        if str(self.data["control_mode"]) not in ("player", "ai", "demo"):
+            self.data["control_mode"] = "player"
+        self.data["ai_difficulty"] = max(
+            0, min(len(AI_ALGORITHMS) - 1, int(self.data["ai_difficulty"]))
+        )
+        if int(self.data["replay_speed"]) not in REPLAY_SPEEDS:
+            self.data["replay_speed"] = 1
+
+    @staticmethod
+    def _closest(value: int, choices: List[int], fallback: int) -> int:
+        return min(choices, key=lambda item: abs(item - value)) if choices else fallback
+
+    def apply_to(self, config: Config) -> None:
+        config.master_volume = float(self.data["master_volume"])
+        config.sfx_volume = float(self.data["sfx_volume"])
+        config.show_glow = bool(self.data["show_glow"])
+        config.show_grid = bool(self.data["show_grid"])
+        config.key_scheme = int(self.data["key_scheme"]) % 3
+        config.difficulty = max(0, min(len(DIFFICULTIES) - 1, int(self.data["difficulty"])))
+        config.speed_bonus = int(self.data["speed_bonus"])
+        config.resolution_index = int(self.data["resolution_index"])
+        config.show_particles = bool(self.data["show_particles"])
+        config.reduce_motion = bool(self.data["reduce_motion"])
+        config.skin = str(self.data["skin"])
+        config.cell_size = config.cell_size_for_resolution
+        config.control_mode = str(self.data["control_mode"])
+        config.ai_difficulty = int(self.data["ai_difficulty"])
+        config.ai_show_search = bool(self.data["ai_show_search"])
+        config.auto_record = bool(self.data["auto_record"])
+        config.replay_speed = int(self.data["replay_speed"])
+
+    def persist(self) -> None:
+        self.store.save(self.data)
+
+
+# ========== 录像层：输入录制 / SQLite 存档 / 确定性回放 ==========
+
+@dataclass
+class ReplayEntry:
+    """一局录像：随机种子 + 规则版本 + 按逻辑步编号的动作序列。"""
+
+    id: int = 0
+    seed: Optional[int] = None
+    score: int = 0
+    duration: float = 0.0
+    steps: int = 0
+    actions: List[Dict[str, object]] = field(default_factory=list)
+    mode: str = "classic"
+    difficulty: int = 1
+    speed_bonus: int = 0
+    rule_version: str = RULE_VERSION
+    player_name: str = "PLAYER"
+    control_mode: str = "player"
+    won: bool = False
+    created_at: str = ""
+
+
+class ReplayRecorder:
+    """只记录「第几步 → 什么方向」，不记录画面，体积与帧率无关。"""
+
+    MAX_ACTIONS = 20000
+
+    def __init__(self) -> None:
+        self.entry = ReplayEntry()
+        self.active = False
+
+    def reset(self) -> None:
+        self.entry = ReplayEntry()
+        self.active = False
+
+    def start(self, game: SnakeGame, seed: int, config: Config,
+              player_name: str, control_mode: str) -> None:
+        self.entry = ReplayEntry(
+            seed=int(seed),
+            mode=game.mode.name.lower(),
+            difficulty=game.difficulty,
+            speed_bonus=config.speed_bonus,
+            player_name=player_name or "PLAYER",
+            control_mode=control_mode,
+            rule_version=RULE_VERSION,
+            created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        self.active = True
+
+    def record(self, frame: int, action: str) -> None:
+        if not self.active or len(self.entry.actions) >= self.MAX_ACTIONS:
+            return
+        self.entry.actions.append({"frame": int(frame), "action": str(action)})
+
+    def finish(self, game: SnakeGame) -> Optional[ReplayEntry]:
+        if not self.active:
+            return None
+        entry = self.entry
+        entry.score = game.score
+        entry.duration = round(game.elapsed, 1)
+        entry.steps = game.step_count
+        entry.won = game.state is GameState.WON
+        self.active = False
+        return entry
+
+
+class ReplayStore:
+    """录像持久化到 SQLite；连接不可用时全部操作安全降级。"""
+
+    COLUMNS = (
+        "seed, score, duration, steps, actions, mode, difficulty, "
+        "speed_bonus, rule_version, player_name, control_mode, won, created_at"
+    )
+
+    def __init__(self, store: SqliteStore) -> None:
+        self.store = store
+
+    @staticmethod
+    def _row_to_entry(row: Tuple[object, ...]) -> ReplayEntry:
+        return ReplayEntry(
+            id=int(row[0]), seed=int(row[1]) if row[1] is not None else None,
+            score=int(row[2]), duration=float(row[3]), steps=int(row[4]),
+            actions=json.loads(str(row[5])) if str(row[5]).startswith("[") else [],
+            mode=str(row[6]), difficulty=int(row[7]), speed_bonus=int(row[8]),
+            rule_version=str(row[9]), player_name=str(row[10]),
+            control_mode=str(row[11]), won=bool(row[12]), created_at=str(row[13]),
+        )
+
+    def save(self, entry: ReplayEntry) -> int:
+        return self.store.insert(
+            "INSERT INTO replays (" + self.COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?, ?)",
+            (
+                entry.seed, entry.score, entry.duration, entry.steps,
+                json.dumps(entry.actions, ensure_ascii=False), entry.mode,
+                entry.difficulty, entry.speed_bonus, entry.rule_version,
+                entry.player_name, entry.control_mode, int(entry.won),
+                entry.created_at,
+            ),
+        )
+
+    def all(self, limit: int = 12) -> List[ReplayEntry]:
+        rows = self.store.query(
+            "SELECT id, " + self.COLUMNS + " FROM replays ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        return [self._row_to_entry(row) for row in rows]
+
+    def get(self, replay_id: int) -> Optional[ReplayEntry]:
+        rows = self.store.query(
+            "SELECT id, " + self.COLUMNS + " FROM replays WHERE id = ?",
+            (replay_id,),
+        )
+        return self._row_to_entry(rows[0]) if rows else None
+
+    def delete(self, replay_id: int) -> bool:
+        return self.store.execute("DELETE FROM replays WHERE id = ?", (replay_id,))
+
+
+class ReplayPlayer:
+    """用相同 seed / 模式 / 难度 / 速度配置重建游戏，按记录的动作重放。"""
+
+    def __init__(self, entry: ReplayEntry, config: Config) -> None:
+        self.entry = entry
+        self.config = replace(
+            config,
+            difficulty=max(0, min(len(DIFFICULTIES) - 1, entry.difficulty)),
+            speed_bonus=entry.speed_bonus,
+        )
+        modes = {mode.name.lower(): mode for mode in GameMode}
+        self.mode = modes.get(entry.mode, GameMode.CLASSIC)
+        self.game = SnakeGame(self.config, seed=entry.seed)
+        self.game.start(self.mode, self.config.difficulty, seed=entry.seed)
+        self.game.state = GameState.PLAYING   # 回放跳过倒计时
+        self.actions = sorted(
+            entry.actions, key=lambda item: int(item.get("frame", 0))
+        )
+        self.index = 0
+        self.speed = config.replay_speed if config.replay_speed in REPLAY_SPEEDS else 1
+        self.done = False
+
+    def advance(self) -> Optional[StepResult]:
+        if self.done or self.game.is_over():
+            self.done = True
+            return None
+        frame = self.game.step_count + 1
+        while self.index < len(self.actions) \
+                and int(self.actions[self.index].get("frame", 0)) < frame:
+            self.index += 1
+        while self.index < len(self.actions) \
+                and int(self.actions[self.index].get("frame", 0)) == frame:
+            name = str(self.actions[self.index].get("action", ""))
+            if name in Direction.__members__:
+                self.game.queue_turn(Direction[name])
+            self.index += 1
+        result = self.game.step()
+        if self.game.is_over() or self.game.step_count >= self.entry.steps:
+            self.done = True
+        return result
+
+    @property
+    def progress(self) -> float:
+        total = max(1, self.entry.steps)
+        return min(1.0, self.game.step_count / total)
 
 
 # ========== 音频层 ==========
 # 不引入外部音频文件：用同一个合成器生成全部音效，保证音色与调式一致。
-# 所有音高取自 C 大调五声音阶，任意组合都和声协调，不会彼此「打架」。
+# 所有音高取自 C 大调五声音阶，任意组合都和声协调。
+
 AUDIO_RATE = 22050
 
 NOTE = {
@@ -373,29 +1797,36 @@ NOTE = {
     "G5": 783.99,
 }
 
-# 音效配方：名称 -> (音符序列, 时长秒, 相对增益)
-# 音符 = (音名, 起始比例, 时长比例)；增益是总线之下的分组级别，不逐帧手调
 SOUND_RECIPES = {
-    "turn":      ((("A4", 0.00, 1.00),), 0.050, 0.10),
-    "eat_a":     ((("C5", 0.00, 0.55), ("E5", 0.45, 0.55)), 0.160, 0.62),
-    "eat_b":     ((("D5", 0.00, 0.55), ("G5", 0.45, 0.55)), 0.160, 0.62),
-    "speed_up":  ((("A4", 0.00, 0.45), ("C5", 0.50, 0.55)), 0.160, 0.34),
-    "game_over": ((("E4", 0.00, 0.50), ("C4", 0.45, 0.60)), 0.380, 0.60),
-    "win":       ((("C5", 0.00, 0.32), ("E5", 0.33, 0.32),
-                   ("G5", 0.66, 0.40)), 0.520, 0.58),
-    "restart":   ((("G4", 0.00, 0.50), ("C5", 0.45, 0.60)), 0.180, 0.36),
-    "toggle":    ((("C5", 0.00, 1.00),), 0.060, 0.20),
+    "turn":       ((("A4", 0.00, 1.00),), 0.050, 0.10),
+    "eat_a":      ((("C5", 0.00, 0.55), ("E5", 0.45, 0.55)), 0.160, 0.62),
+    "eat_b":      ((("D5", 0.00, 0.55), ("G5", 0.45, 0.55)), 0.160, 0.62),
+    "golden":     ((("E5", 0.00, 0.30), ("G5", 0.30, 0.30),
+                    ("C5", 0.62, 0.45)), 0.300, 0.66),
+    "powerup":    ((("G4", 0.00, 0.30), ("C5", 0.28, 0.30),
+                    ("E5", 0.56, 0.44)), 0.260, 0.52),
+    "shield":     ((("A4", 0.00, 0.50), ("D5", 0.40, 0.60)), 0.220, 0.46),
+    "speed_up":   ((("A4", 0.00, 0.45), ("C5", 0.50, 0.55)), 0.160, 0.34),
+    "game_over":  ((("E4", 0.00, 0.50), ("C4", 0.45, 0.60)), 0.380, 0.60),
+    "win":        ((("C5", 0.00, 0.32), ("E5", 0.33, 0.32),
+                    ("G5", 0.66, 0.40)), 0.520, 0.58),
+    "restart":    ((("G4", 0.00, 0.50), ("C5", 0.45, 0.60)), 0.180, 0.36),
+    "toggle":     ((("C5", 0.00, 1.00),), 0.060, 0.20),
+    "click":      ((("D5", 0.00, 1.00),), 0.045, 0.16),
+    "confirm":    ((("C5", 0.00, 0.45), ("G5", 0.40, 0.60)), 0.180, 0.40),
+    "countdown":  ((("E4", 0.00, 1.00),), 0.080, 0.24),
+    "go":         ((("G4", 0.00, 0.40), ("C5", 0.35, 0.65)), 0.200, 0.44),
+    "time_up":    ((("A4", 0.00, 0.35), ("E4", 0.35, 0.35),
+                    ("C4", 0.70, 0.40)), 0.360, 0.56),
 }
 
 
 def _gain(slider01: float) -> float:
-    """把 0..1 的音量滑块平方后映射为线性增益（audio-design 的总线映射）。"""
     value = max(0.0, min(1.0, slider01))
     return value * value
 
 
 def _envelope(t: float, duration: float, attack: float, release: float) -> float:
-    """线性起音 + 自然衰减 + 线性收音，消除硬起硬停造成的爆音。"""
     if t < attack:
         return t / attack
     if t > duration - release:
@@ -404,7 +1835,7 @@ def _envelope(t: float, duration: float, attack: float, release: float) -> float
 
 
 def _synth(notes, duration: float) -> bytes:
-    """合成 16-bit 单声道 PCM：正弦基频 + 少量二次谐波，音色统一且柔和。"""
+    """合成 16-bit 单声道 PCM：正弦基频 + 二次谐波。"""
     total = max(1, int(AUDIO_RATE * duration))
     samples = array.array("h", [0]) * total
     for name, start, length in notes:
@@ -425,22 +1856,19 @@ def _synth(notes, duration: float) -> bytes:
 
 
 class Sfx:
-    """音效总线：统一音量分组、变体与触发节流；无音频设备时静默降级。
-
-    pygame.init() 在无音频设备的机器上不会抛异常，只是让 mixer 保持关闭，
-    因此这里检查 get_init() 并把所有播放降级为空操作。
-    """
+    """音效总线：统一音量、变体轮换、触发节流；无音频设备时静默降级。"""
 
     EAT_VARIANTS = ("eat_a", "eat_b")
 
     def __init__(self, config: Config) -> None:
-        self._bus_gain = config.master_volume * _gain(config.sfx_volume)
+        self._config = config
         self._muted = False
         self._last: Dict[str, float] = {}
         self._last_variant: Optional[str] = None
         self.sounds: Dict[str, object] = {}
         self.levels: Dict[str, float] = {}
         self.enabled = False
+        self.refresh_volume()
         if pygame is None or pygame.mixer.get_init() is None:
             return
         for name, (notes, duration, gain) in SOUND_RECIPES.items():
@@ -450,6 +1878,9 @@ class Sfx:
             except (pygame.error, ValueError):
                 continue
         self.enabled = bool(self.sounds)
+
+    def refresh_volume(self) -> None:
+        self._bus_gain = self._config.master_volume * _gain(self._config.sfx_volume)
 
     @property
     def muted(self) -> bool:
@@ -462,7 +1893,6 @@ class Sfx:
         return self._muted
 
     def play(self, name: str, cooldown: float = 0.0) -> None:
-        """按名称播放；cooldown 与逻辑步长挂钩，避免高速时音效叠成噪音。"""
         if not self.enabled or self._muted:
             return
         now = time.monotonic()
@@ -476,12 +1906,11 @@ class Sfx:
         sound.play()
 
     def play_eat(self, cooldown: float) -> None:
-        """吃食物：两个音高变体轮换且不重复上一次，消除连续拾取的「机关枪」感。"""
         if not self.enabled or self._muted:
             return
         choices = [
-            v for v in self.EAT_VARIANTS
-            if v in self.sounds and v != self._last_variant
+            variant for variant in self.EAT_VARIANTS
+            if variant in self.sounds and variant != self._last_variant
         ]
         if not choices:
             return
@@ -490,14 +1919,13 @@ class Sfx:
         self.play(name, cooldown)
 
 
-# ========== 渲染层 ==========
+# ========== 渲染层：字体与霓虹工具 ==========
 
+@lru_cache(maxsize=64)
 def load_font(size: int):
-    """加载可显示中文的字体，找不到时回退 pygame 自带默认字体。
+    """加载可显示中文的字体；按文件路径加载，绕开 SysFont 的注册表缺陷。
 
-    刻意不用 pygame.font.match_font() / SysFont()：pygame 2.6.1 在 Windows
-    上会扫描注册表字体项，sysfont.py 假定值是字符串，遇到整数（REG_DWORD）
-    会在 splitext(font) 处抛 TypeError。直接按文件路径加载可绕开该缺陷。
+    加缓存：UI 每帧为按钮调用本函数，不缓存会每帧重复扫描字体目录。
     """
     for directory in _font_directories():
         for filename in FONT_FILENAMES:
@@ -511,449 +1939,2042 @@ def load_font(size: int):
     return pygame.font.Font(None, size)
 
 
-class Renderer:
-    """绘制与交互反馈：静态内容预渲染，动态内容只在状态变化时重排。"""
+_GLOW_CACHE: Dict[Tuple[int, str, Tuple[int, int, int]], object] = {}
 
-    POP_TIME = 0.28          # 分数放大回弹
-    PULSE_TIME = 0.35        # 拾取扩散环
-    SPEED_FLASH_TIME = 0.40  # 速度条新增段高亮
-    FADE_TIME = 0.28         # 结束卡片淡入
+
+def glow_text(font, text: str, color, glow_color, strength: int = 4):
+    """生成静态霓虹发光文字；带缓存，不在每帧重新合成。"""
+    key = (id(font), text, tuple(glow_color))
+    cached = _GLOW_CACHE.get(key)
+    if cached is not None:
+        return cached
+    base = font.render(text, True, color)
+    pad = strength * 2
+    surface = pygame.Surface(
+        (base.get_width() + pad * 2, base.get_height() + pad * 2), pygame.SRCALPHA
+    )
+    halo = font.render(text, True, glow_color)
+    halo.set_alpha(96)
+    for dx in (-strength, 0, strength):
+        for dy in (-strength, 0, strength):
+            if dx == 0 and dy == 0:
+                continue
+            surface.blit(halo, (pad + dx, pad + dy))
+    surface.blit(base, (pad, pad))
+    _GLOW_CACHE[key] = surface
+    return surface
+
+
+def draw_neon_button(surface, rect, label: str, font, color, selected: bool,
+                     subtitle: str = "") -> None:
+    """统一的霓虹按钮：选中项左侧亮条 + 更亮的边框，不靠闪烁吸引注意。"""
+    x, y, width, height = rect
+    fill = (24, 32, 52) if selected else (16, 21, 35)
+    pygame.draw.rect(surface, fill, rect, border_radius=10)
+    pygame.draw.rect(
+        surface, color if selected else COLOR_BOARD_EDGE,
+        rect, width=2 if selected else 1, border_radius=10,
+    )
+    if selected:
+        pygame.draw.rect(surface, color, (x, y + 8, 4, height - 16), border_radius=2)
+    text = font.render(label, True, color if selected else COLOR_TEXT)
+    if subtitle:
+        # 主标题与英文副标题分列上下，固定位置避免重叠
+        surface.blit(text, (x + 18, y + 7))
+        sub = load_font(12).render(subtitle, True, COLOR_TEXT_DIM)
+        surface.blit(sub, (x + 18, y + height - 18))
+    else:
+        surface.blit(text, (x + (width - text.get_width()) // 2,
+                            y + (height - text.get_height()) // 2))
+
+
+@dataclass
+class Particle:
+    """一枚粒子；life <= 0 表示在对象池中空闲。"""
+
+    x: float = 0.0
+    y: float = 0.0
+    vx: float = 0.0
+    vy: float = 0.0
+    life: float = 0.0
+    ttl: float = 1.0
+    color: Color = (255, 255, 255)
+    size: int = 3
+
+
+class ParticlePool:
+    """固定容量对象池：粒子只复用，不在游戏循环中频繁创建/销毁对象。"""
+
+    def __init__(self, capacity: int = 240) -> None:
+        self.items: List[Particle] = [Particle() for _ in range(capacity)]
+        self._cursor = 0
+
+    def emit(self, x: float, y: float, color: Color, count: int = 16,
+             speed: float = 90.0, ttl: float = 0.6) -> None:
+        total = len(self.items)
+        for offset in range(min(count, total)):
+            particle = self.items[(self._cursor + offset) % total]
+            angle = random.random() * math.tau
+            magnitude = speed * (0.35 + random.random() * 0.9)
+            particle.x, particle.y = x, y
+            particle.vx = math.cos(angle) * magnitude
+            particle.vy = math.sin(angle) * magnitude
+            particle.life = particle.ttl = ttl * (0.7 + random.random() * 0.6)
+            particle.color = color
+            particle.size = random.choice((2, 3, 3, 4))
+        self._cursor = (self._cursor + count) % total
+
+    def update(self, dt: float) -> None:
+        for particle in self.items:
+            if particle.life <= 0.0:
+                continue
+            particle.x += particle.vx * dt
+            particle.y += particle.vy * dt
+            particle.vx *= 0.94
+            particle.vy *= 0.94
+            particle.life -= dt
+            if particle.life <= 0.0:
+                particle.life = 0.0
+
+    def clear(self) -> None:
+        for particle in self.items:
+            particle.life = 0.0
+
+    def draw(self, surface, cache: Dict[Color, object]) -> None:
+        for particle in self.items:
+            if particle.life <= 0.0:
+                continue
+            sprite = cache.get(particle.color)
+            if sprite is None:
+                sprite = _build_particle_sprite(particle.color)
+                cache[particle.color] = sprite
+            alpha = max(0, min(255, int(255 * particle.life / particle.ttl)))
+            sprite.set_alpha(alpha)
+            size = particle.size
+            surface.blit(sprite, (int(particle.x) - size, int(particle.y) - size),
+                         (0, 0, size * 2, size * 2))
+
+
+def _build_particle_sprite(color: Color):
+    """粒子贴图：预渲染一次软边光点，后续只改 alpha 与缩放。"""
+    size = 12
+    sprite = pygame.Surface((size, size), pygame.SRCALPHA)
+    center = size // 2
+    for radius in range(center, 0, -1):
+        alpha = int(200 * (1.0 - radius / center) ** 1.4)
+        pygame.draw.circle(sprite, (*color, alpha), (center, center), radius)
+    return sprite
+
+
+class Renderer:
+    """游戏画面渲染：静态预渲染 + 动态元素 + 状态绑定的一次性反馈。"""
+
+    POP_TIME = 0.28
+    PULSE_TIME = 0.35
+    SPEED_FLASH_TIME = 0.40
+    FADE_TIME = 0.28
+    SHAKE_TIME = 0.22
+
+    TOAST_TIME = 2.6
 
     def __init__(self, config: Config, screen) -> None:
         self.config = config
         self.screen = screen
-        self.font = load_font(30)        # 分数大号
-        self.ui_font = load_font(18)     # 顶栏数值 / 卡片分数
-        self.label_font = load_font(14)  # 小标签
-        self.overlay_font = load_font(30)
-        self.tip_font = load_font(16)
+        self._real_screen = screen
+        self.skin = next((item for item in SKINS if item.code == config.skin), SKINS[0])
+        self.font_number = load_font(34)
+        self.font_title = load_font(38)
+        self.font_ui = load_font(19)
+        self.font_label = load_font(14)
+        self.font_tip = load_font(16)
+        self.font_overlay = load_font(30)
 
         self._background = self._build_background()
-        self._glow = self._build_glow()
+        self._glow_food = self._build_glow(self.skin.food)
+        self._glow_gold = self._build_glow(COLOR_GOLD)
+        self._ambient = self._build_ambient()
         self._veil = pygame.Surface(config.screen_size, pygame.SRCALPHA)
-        self._veil.fill((0, 0, 0, 255))
+        self._frame = pygame.Surface(config.screen_size)
+        self._danger_overlay = self._build_danger_overlay()
+        self._search_overlay = self._build_search_overlay()
+        self._particle_cache: Dict[Color, object] = {}
+        self._ring_cache: Dict[Tuple[Color, int], object] = {}
         self._text = self._build_text()
+        self._score_surface: Optional[object] = None
+        self._score_value: Optional[int] = None
 
-        self._score_value = None
-        self._score_surface = None
-        self._speed_value = None
-        self._speed_surface = None
-        self._card_key = None
-        self._card = None
         self._muted = False
-        self._ending = False
-
-        # 反馈计时器（0..1，逐帧衰减）
         self._pop = 0.0
         self._pulse = 0.0
         self._pulse_cell: Optional[Cell] = None
-        self._speed_flash = 0.0
+        self._flash = 0.0
+        self._flash_color = COLOR_ACCENT
         self._fade = 0.0
+        self._ending = False
+        self._shake = 0.0
+        self._phase = 0.0
+        self._turn_pulse = 0.0
+        self._particles = ParticlePool()
+        self._prev_body: List[Cell] = []
+        self._curr_body: List[Cell] = []
+        self._step_t = 1.0
+        self._step_interval = 0.125
+        self._toast: Optional[str] = None
+        self._toast_timer = 0.0
 
     # ---- 预渲染 ----
 
     def _build_background(self):
-        """顶栏、棋盘、底栏全部静态化，每帧只 blit 一次。"""
         cfg = self.config
-        cell = cfg.cell_size
         width, height = cfg.screen_size
         surface = pygame.Surface(cfg.screen_size)
         surface.fill(COLOR_WINDOW)
-
+        # 预渲染静态星点：动态光晕每帧移动，星点保持不动，形成层次
+        rng = random.Random(2048)
+        for _ in range(46):
+            px = rng.randrange(width)
+            py = rng.randrange(cfg.hud_height, cfg.footer_y)
+            brightness = rng.randrange(26, 62)
+            pygame.draw.circle(surface, (brightness, brightness + 8, brightness + 20),
+                               (px, py), 1)
         pygame.draw.rect(surface, COLOR_PANEL, (0, 0, width, cfg.hud_height))
-        pygame.draw.line(
-            surface, COLOR_BOARD_EDGE, (0, cfg.hud_height), (width, cfg.hud_height)
-        )
-        pygame.draw.rect(
-            surface, COLOR_PANEL, (0, cfg.footer_y, width, cfg.footer_height)
-        )
-        pygame.draw.line(
-            surface, COLOR_BOARD_EDGE, (0, cfg.footer_y), (width, cfg.footer_y)
-        )
-
+        pygame.draw.line(surface, COLOR_BOARD_EDGE, (0, cfg.hud_height),
+                         (width, cfg.hud_height))
+        pygame.draw.rect(surface, COLOR_PANEL,
+                         (0, cfg.footer_y, width, cfg.footer_height))
+        pygame.draw.line(surface, COLOR_BOARD_EDGE, (0, cfg.footer_y),
+                         (width, cfg.footer_y))
         bx, by = cfg.board_origin
         bw, bh = cfg.board_size
         frame = (bx - 1, by - 1, bw + 2, bh + 2)
-        pygame.draw.rect(surface, COLOR_BOARD, frame, border_radius=6)
+        pygame.draw.rect(surface, self.skin.board, frame, border_radius=6)
         pygame.draw.rect(surface, COLOR_BOARD_EDGE, frame, width=1, border_radius=6)
-        for x in range(bx + cell, bx + bw, cell):
-            pygame.draw.line(surface, COLOR_GRID, (x, by), (x, by + bh))
-        for y in range(by + cell, by + bh, cell):
-            pygame.draw.line(surface, COLOR_GRID, (bx, y), (bx + bw, y))
-        return surface.convert()
+        if cfg.show_grid:
+            for x in range(bx + cfg.cell_size, bx + bw, cfg.cell_size):
+                pygame.draw.line(surface, self.skin.grid, (x, by), (x, by + bh))
+            for y in range(by + cfg.cell_size, by + bh, cfg.cell_size):
+                pygame.draw.line(surface, self.skin.grid, (bx, y), (bx + bw, y))
+        return surface
 
-    def _build_glow(self):
-        """食物柔光：同心圆累积低 alpha，只在拾取物周围形成一点暖色。"""
+    def _build_ambient(self):
+        """一张缓存的径向环境光；每帧只移动/改 alpha，不重建 Surface。"""
+        size = 360
+        glow = pygame.Surface((size, size), pygame.SRCALPHA)
+        center = size // 2
+        for radius in range(center, 0, -4):
+            alpha = int(26 * (1.0 - radius / center) ** 1.3)
+            pygame.draw.circle(
+                glow, (*self.skin.body_alt, alpha), (center, center), radius
+            )
+        return glow
+
+    def _build_danger_overlay(self):
+        size = self.config.cell_size
+        overlay = pygame.Surface((size - 2, size - 2), pygame.SRCALPHA)
+        overlay.fill((*COLOR_DANGER, 46))
+        return overlay
+
+    def _build_search_overlay(self):
+        size = self.config.cell_size
+        overlay = pygame.Surface((size - 2, size - 2), pygame.SRCALPHA)
+        overlay.fill((*COLOR_NEON_CYAN, 34))
+        return overlay
+
+    def _build_glow(self, color):
         size = self.config.cell_size * 3
         center = size // 2
         glow = pygame.Surface((size, size), pygame.SRCALPHA)
         for radius in range(center, 0, -2):
-            alpha = int(22 * (1 - radius / center))
-            pygame.draw.circle(glow, (*COLOR_FOOD, alpha), (center, center), radius)
+            alpha = int(24 * (1 - radius / center))
+            pygame.draw.circle(glow, (*color, alpha), (center, center), radius)
         return glow
 
     def _build_text(self):
         return {
-            "brand": self.ui_font.render("贪吃蛇", True, COLOR_TEXT),
-            "brand_sub": self.label_font.render("SNAKE", True, COLOR_TEXT_FAINT),
-            "score_label": self.label_font.render("分数", True, COLOR_TEXT_DIM),
-            "speed_label": self.label_font.render("速度", True, COLOR_TEXT_DIM),
-            "hint": self.tip_font.render(
-                "方向键 / WASD 转向   ·   ESC 退出", True, COLOR_TEXT_DIM
+            "brand": glow_text(self.font_ui, "NEON SNAKE", COLOR_TEXT, COLOR_ACCENT, 2),
+            "score": self.font_label.render("分数", True, COLOR_TEXT_DIM),
+            "best": self.font_label.render("最高", True, COLOR_TEXT_DIM),
+            "speed": self.font_label.render("速度", True, COLOR_TEXT_DIM),
+            "time": self.font_label.render("剩余时间", True, COLOR_TEXT_DIM),
+            "hint": self.font_tip.render(
+                "方向键 / WASD 转向   ·   F1 切换 AI   ·   ESC 暂停   ·   M 静音",
+                True, COLOR_TEXT_DIM
             ),
-            "rule": self.tip_font.render(
-                "每颗食物 +10 分   ·   分数越高速度越快", True, COLOR_TEXT_DIM
-            ),
-            "sound_on": self.tip_font.render("音效 开  [M]", True, COLOR_ACCENT),
-            "sound_off": self.tip_font.render("音效 关  [M]", True, COLOR_TEXT_DIM),
+            "sound_on": self.font_tip.render("音效 开 [M]", True, COLOR_ACCENT),
+            "sound_off": self.font_tip.render("音效 关 [M]", True, COLOR_TEXT_DIM),
         }
 
-    def _number(self, value: int, kind: str):
-        """数字文本只在数值变化时重排（font.render 是常见的帧预算陷阱）。"""
-        value_attr = f"_{kind}_value"
-        surf_attr = f"_{kind}_surface"
-        if getattr(self, value_attr) != value:
-            setattr(self, value_attr, value)
-            if kind == "score":
-                text, font, color = str(value), self.font, COLOR_ACCENT
-            else:
-                text, font, color = f"{value} 格/秒", self.ui_font, COLOR_TEXT
-            setattr(self, surf_attr, font.render(text, True, color))
-        return getattr(self, surf_attr)
-
-    # ---- 反馈事件（只在状态变化时调用，不逐帧轮询） ----
+    # ---- 反馈事件 ----
 
     def update(self, dt: float) -> None:
         self._pop = max(0.0, self._pop - dt / self.POP_TIME)
         self._pulse = max(0.0, self._pulse - dt / self.PULSE_TIME)
-        self._speed_flash = max(0.0, self._speed_flash - dt / self.SPEED_FLASH_TIME)
+        self._flash = max(0.0, self._flash - dt / self.SPEED_FLASH_TIME)
+        self._shake = max(0.0, self._shake - dt / self.SHAKE_TIME)
+        self._turn_pulse = max(0.0, self._turn_pulse - dt / 0.22)
+        self._phase += dt
+        self._toast_timer = max(0.0, self._toast_timer - dt)
+        if self._toast_timer <= 0.0:
+            self._toast = None
+        if self.config.reduce_motion:
+            self._step_t = 1.0
+        else:
+            self._step_t = min(1.0, self._step_t + dt / self._step_interval)
+        self._particles.update(dt)
         if self._ending and self._fade < 1.0:
             self._fade = min(1.0, self._fade + dt / self.FADE_TIME)
 
-    def on_eat(self, cell: Cell) -> None:
+    def on_eat(self, cell: Cell, golden: bool) -> None:
         self._pop = 1.0
         self._pulse = 1.0
         self._pulse_cell = cell
+        self._flash = 0.6
+        self._flash_color = COLOR_GOLD if golden else COLOR_ACCENT
+        cx, cy = self._cell_center(cell)
+        if self.config.show_particles and not self.config.reduce_motion:
+            self._particles.emit(
+                cx, cy, COLOR_GOLD if golden else self.skin.food,
+                count=22 if golden else 16, speed=110 if golden else 80,
+                ttl=0.75 if golden else 0.55,
+            )
+        if not self.config.reduce_motion:
+            self._shake = max(self._shake, 0.45)
+
+    def on_powerup(self, cell: Cell, color) -> None:
+        self._pulse = 1.0
+        self._pulse_cell = cell
+        self._flash = 1.0
+        self._flash_color = color
+        cx, cy = self._cell_center(cell)
+        if self.config.show_particles and not self.config.reduce_motion:
+            self._particles.emit(cx, cy, color, count=20, speed=100, ttl=0.7)
+
+    def on_shield(self) -> None:
+        self._flash = 1.0
+        self._flash_color = COLOR_ICE
+        if not self.config.reduce_motion:
+            self._shake = 1.0
 
     def on_speed_up(self) -> None:
-        self._speed_flash = 1.0
+        self._flash = 1.0
+        self._flash_color = COLOR_GOLD
 
-    def on_end(self, state: GameState) -> None:
+    def on_turn(self) -> None:
+        """蛇头转向时的一次性反馈：轻微高亮，不依赖闪烁。"""
+        self._turn_pulse = 1.0
+
+    def on_step(self, previous: Sequence[Cell], current: Sequence[Cell],
+                interval: float) -> None:
+        """记录前后两帧蛇身，供插值绘制使用；只在逻辑步推进时调用。"""
+        self._prev_body = list(previous)
+        self._curr_body = list(current)
+        self._step_interval = max(0.04, interval)
+        self._step_t = 0.0
+
+    def on_end(self, cell: Optional[Cell] = None) -> None:
         self._ending = True
         self._fade = 0.0
-        self._card_key = None
+        if cell is not None and self.config.show_particles \
+                and not self.config.reduce_motion:
+            cx, cy = self._cell_center(cell)
+            self._particles.emit(cx, cy, COLOR_LOSE, count=34, speed=150, ttl=0.9)
+        if not self.config.reduce_motion:
+            self._shake = 1.0
+
+    def on_notice(self, text: str) -> None:
+        """普通状态提示：只显示横幅，不触发成就闪光与粒子。"""
+        self._toast = text
+        self._toast_timer = self.TOAST_TIME
+
+    def on_achievement(self, name: str) -> None:
+        self._toast = f"★ 成就解锁：{name}"
+        self._toast_timer = self.TOAST_TIME
+        self._flash = 0.8
+        self._flash_color = COLOR_GOLD
+        cx, cy = self._cell_center(
+            (self.config.grid_width // 2, self.config.grid_height // 2)
+        )
+        if self.config.show_particles and not self.config.reduce_motion:
+            self._particles.emit(cx, cy, COLOR_GOLD, count=26, speed=130, ttl=0.8)
 
     def on_restart(self) -> None:
         self._ending = False
         self._fade = 0.0
         self._pop = 0.0
         self._pulse = 0.0
-        self._speed_flash = 0.0
-        self._card_key = None
+        self._flash = 0.0
+        self._shake = 0.0
+        self._turn_pulse = 0.0
+        self._step_t = 1.0
+        self._prev_body = []
+        self._curr_body = []
+        self._toast = None
+        self._toast_timer = 0.0
+        self._particles.clear()
 
     def set_muted(self, muted: bool) -> None:
         self._muted = muted
 
-    # ---- 绘制 ----
+    def refresh_settings(self) -> None:
+        """设置变化后重建依赖配置项的预渲染资源。"""
+        self.skin = next((item for item in SKINS if item.code == self.config.skin), SKINS[0])
+        self._background = self._build_background()
+        self._glow_food = self._build_glow(self.skin.food)
+        self._glow_gold = self._build_glow(COLOR_GOLD)
+        self._ambient = self._build_ambient()
+        self._danger_overlay = self._build_danger_overlay()
+        self._search_overlay = self._build_search_overlay()
+
+    def set_screen(self, screen) -> None:
+        """分辨率切换后替换显示面，并重建所有与尺寸相关的缓存。"""
+        self._real_screen = screen
+        self.screen = screen
+        self._veil = pygame.Surface(self.config.screen_size, pygame.SRCALPHA)
+        self._frame = pygame.Surface(self.config.screen_size)
+        self._ring_cache.clear()
+        self.refresh_settings()
+
+    # ---- 游戏内元素 ----
 
     def _cell_center(self, cell: Cell) -> Tuple[int, int]:
         ox, oy = self.config.board_origin
-        c = self.config.cell_size
-        return ox + cell[0] * c + c // 2, oy + cell[1] * c + c // 2
+        size = self.config.cell_size
+        return ox + cell[0] * size + size // 2, oy + cell[1] * size + size // 2
+
+    def _draw_obstacles(self, game: SnakeGame) -> None:
+        ox, oy = self.config.board_origin
+        size = self.config.cell_size
+        for x, y in game.obstacles:
+            rect = (ox + x * size + 2, oy + y * size + 2, size - 5, size - 5)
+            pygame.draw.rect(self.screen, COLOR_OBSTACLE, rect, border_radius=3)
+            pygame.draw.rect(self.screen, COLOR_OBSTACLE_EDGE, rect, width=1,
+                             border_radius=3)
+
+    def _draw_danger(self, game: SnakeGame) -> None:
+        """生存模式：外圈危险区用半透明红格标识，形状编码危险而非闪烁。"""
+        margin = game.danger_margin
+        if margin <= 0:
+            return
+        ox, oy = self.config.board_origin
+        size = self.config.cell_size
+        overlay = self._danger_overlay
+        for x in range(game.config.grid_width):
+            for y in range(game.config.grid_height):
+                if x < margin or y < margin or \
+                        x >= game.config.grid_width - margin or \
+                        y >= game.config.grid_height - margin:
+                    self.screen.blit(overlay, (ox + x * size + 1, oy + y * size + 1))
+        edge = (
+            ox + margin * size, oy + margin * size,
+            self.config.board_size[0] - margin * size * 2,
+            self.config.board_size[1] - margin * size * 2,
+        )
+        pygame.draw.rect(self.screen, COLOR_DANGER, edge, width=2, border_radius=3)
 
     def _draw_food(self, game: SnakeGame) -> None:
-        if game.food is None:
+        food = game.food
+        if food is None:
             return
-        cx, cy = self._cell_center(game.food)
-        half = self._glow.get_width() // 2
-        self.screen.blit(self._glow, (cx - half, cy - half))
-        radius = self.config.cell_size // 2 - 3
-        pygame.draw.circle(self.screen, COLOR_FOOD, (cx, cy), radius)
-        pygame.draw.circle(
-            self.screen, COLOR_FOOD_HILIGHT, (cx - radius // 3, cy - radius // 3), 2
-        )
+        cx, cy = self._cell_center(food.cell)
+        golden = food.kind is FoodKind.GOLDEN
+        glow = self._glow_gold if golden else self._glow_food
+        half = glow.get_width() // 2
+        if self.config.show_glow:
+            # 黄金食物临近过期时轻微收缩，用形状提示剩余时间
+            scale = max(0.55, min(1.0, (food.ttl or 1.0) / 2.0)) if golden else 1.0
+            if scale < 1.0:
+                glow = pygame.transform.smoothscale(
+                    glow, (int(glow.get_width() * scale), int(glow.get_height() * scale))
+                )
+                half = glow.get_width() // 2
+            self.screen.blit(glow, (cx - half, cy - half))
+        radius = self.config.cell_size // 2 - 4
+        color = COLOR_GOLD if golden else self.skin.food
+        highlight = COLOR_GOLD_HILIGHT if golden else self.skin.food_hi
+        pygame.draw.circle(self.screen, color, (cx, cy), radius)
+        pygame.draw.circle(self.screen, highlight,
+                           (cx - radius // 3, cy - radius // 3), max(2, radius // 4))
+        if golden:
+            pygame.draw.circle(self.screen, COLOR_GOLD_HILIGHT, (cx, cy),
+                               radius + 2, width=1)
+
+    def _draw_powerup(self, game: SnakeGame) -> None:
+        power = game.powerup
+        if power is None:
+            return
+        cx, cy = self._cell_center(power.cell)
+        size = self.config.cell_size
+        if power.kind is PowerUpKind.SLOW:
+            color = COLOR_ICE
+            points = [(cx, cy - size // 2 + 2), (cx + size // 3, cy),
+                      (cx, cy + size // 2 - 2), (cx - size // 3, cy)]
+            pygame.draw.polygon(self.screen, color, points)
+            pygame.draw.polygon(self.screen, (235, 248, 255), points, width=1)
+        elif power.kind is PowerUpKind.SPEED:
+            color = COLOR_PURPLE
+            points = [(cx + 2, cy - size // 2 + 2), (cx - size // 3, cy + 1),
+                      (cx - 1, cy + 1), (cx - 2, cy + size // 2 - 2),
+                      (cx + size // 3, cy - 1), (cx + 1, cy - 1)]
+            pygame.draw.polygon(self.screen, color, points)
+        else:
+            color = COLOR_ACCENT
+            pygame.draw.circle(self.screen, color, (cx, cy), size // 2 - 3, width=3)
+            pygame.draw.circle(self.screen, (235, 255, 248), (cx, cy), 2)
 
     def _draw_pulse(self) -> None:
-        """拾取瞬间的扩散环：短促、单色、不闪烁，符合 reduce-flashing 原则。"""
+        """拾取扩散环：按半径桶缓存 Surface，不再每帧新建临时表面。"""
         if self._pulse <= 0.0 or self._pulse_cell is None:
             return
         cx, cy = self._cell_center(self._pulse_cell)
         cell = self.config.cell_size
         progress = 1.0 - self._pulse
-        radius = int(cell // 2 + progress * cell * 1.1)
-        alpha = int(150 * self._pulse)
-        ring = pygame.Surface((radius * 2 + 2, radius * 2 + 2), pygame.SRCALPHA)
-        pygame.draw.circle(
-            ring, (*COLOR_ACCENT, alpha), (radius + 1, radius + 1), radius, width=2
-        )
+        radius = int(cell // 2 + progress * cell * 1.1) // 2 * 2
+        color = tuple(self._flash_color)
+        key = (color, radius)
+        ring = self._ring_cache.get(key)
+        if ring is None:
+            ring = pygame.Surface((radius * 2 + 2, radius * 2 + 2), pygame.SRCALPHA)
+            pygame.draw.circle(ring, (*color, 150), (radius + 1, radius + 1),
+                               radius, width=2)
+            self._ring_cache[key] = ring
+        ring.set_alpha(int(150 * self._pulse))
         self.screen.blit(ring, (cx - radius - 1, cy - radius - 1))
 
     def _draw_snake(self, game: SnakeGame) -> None:
+        """蛇身平滑插值：位置在两格之间缓动，并带极轻微的弹性起伏。"""
         cfg = self.config
         cell, (ox, oy) = cfg.cell_size, cfg.board_origin
-        for index, (x, y) in enumerate(game.snake.body):
-            color = COLOR_HEAD if index == 0 else (
-                COLOR_BODY if index % 2 else COLOR_BODY_ALT
+        skin = self.skin
+        interpolate = (
+            not cfg.reduce_motion and bool(self._curr_body)
+            and len(self._prev_body) == len(self._curr_body)
+        )
+        t = min(1.0, max(0.0, self._step_t))
+        eased = 1.0 - (1.0 - t) ** 2
+        positions: List[Tuple[float, float]] = []
+        if interpolate:
+            for index, current in enumerate(self._curr_body):
+                previous = self._prev_body[index]
+                positions.append((
+                    previous[0] + (current[0] - previous[0]) * eased,
+                    previous[1] + (current[1] - previous[1]) * eased,
+                ))
+        else:
+            positions = [(float(x), float(y)) for x, y in game.snake.body]
+
+        for index, (gx, gy) in enumerate(positions):
+            color = skin.head if index == 0 else (
+                skin.body if index % 2 else skin.body_alt
             )
+            wobble = 0.0
+            if interpolate and t < 1.0:
+                wobble = math.sin(self._phase * 7.0 - index * 0.55) * 0.8 * (1.0 - t)
+            left = ox + gx * cell - wobble / 2
+            top = oy + gy * cell - wobble / 2
+            size = cell - 1 + wobble
             pygame.draw.rect(
-                self.screen,
-                color,
-                (ox + x * cell, oy + y * cell, cell - 1, cell - 1),
+                self.screen, color, (left, top, size, size),
                 border_radius=5 if index == 0 else 4,
             )
+            if index == 0 and self._turn_pulse > 0.0:
+                # 转向瞬间描一圈亮边；用描边而非闪烁面板，避免刺眼
+                inset = 2 - int(2 * self._turn_pulse)
+                pygame.draw.rect(
+                    self.screen, skin.head,
+                    (left + inset, top + inset, size - inset * 2,
+                     size - inset * 2),
+                    width=1, border_radius=5,
+                )
 
-        # 蛇头的朝向点：让每次转向都有即时的视觉回应（不只依赖内部状态）
-        hx, hy = game.snake.head
+        hx, hy = positions[0]
         direction = game.snake.direction
-        cx, cy = self._cell_center((hx, hy))
+        cx = ox + hx * cell + cell // 2
+        cy = oy + hy * cell + cell // 2
         px, py = -direction.dy, direction.dx
+        eye_shift = 3 + int(2 * self._turn_pulse)
         for side in (-1, 1):
             pygame.draw.circle(
-                self.screen,
-                COLOR_EYE,
-                (cx + direction.dx * 3 + px * side * 4,
-                 cy + direction.dy * 3 + py * side * 4),
-                2,
+                self.screen, COLOR_EYE,
+                (int(cx + direction.dx * eye_shift + px * side * 4),
+                 int(cy + direction.dy * eye_shift + py * side * 4)), 2,
             )
 
     def _draw_hud(self, game: SnakeGame) -> None:
         cfg = self.config
         width = cfg.screen_width
-        self.screen.blit(self._text["brand"], (cfg.padding, 8))
-        self.screen.blit(self._text["brand_sub"], (cfg.padding, 35))
-        pygame.draw.line(
-            self.screen, COLOR_BOARD_EDGE, (110, 12), (110, cfg.hud_height - 12)
-        )
+        self.screen.blit(self._text["brand"], (cfg.padding - 4, 8))
+        info = MODE_INFO[game.mode]
+        mode_text = self.font_label.render(info.label, True, info.color)
+        self.screen.blit(mode_text, (cfg.padding + 2, 42))
+        pygame.draw.line(self.screen, COLOR_BOARD_EDGE, (168, 12),
+                         (168, cfg.hud_height - 12))
 
-        # 一级信息：分数（大号 + 强调色），拾取时短暂放大回弹
-        x_score = 128
-        self.screen.blit(self._text["score_label"], (x_score, 9))
-        score_surf = self._number(game.score, "score")
+        x = 184
+        self.screen.blit(self._text["score"], (x, 8))
+        if self._score_value != game.score:
+            self._score_value = game.score
+            self._score_surface = self.font_number.render(
+                str(game.score), True, COLOR_ACCENT
+            )
+        score_surf = self._score_surface
         if self._pop > 0.0:
             scale = 1.0 + 0.25 * self._pop * self._pop
             grown = pygame.transform.smoothscale(
-                score_surf,
-                (int(score_surf.get_width() * scale),
-                 int(score_surf.get_height() * scale)),
+                score_surf, (int(score_surf.get_width() * scale),
+                             int(score_surf.get_height() * scale))
             )
-            self.screen.blit(grown, (x_score, 27 + score_surf.get_height() - grown.get_height()))
+            self.screen.blit(grown, (x, 40 + score_surf.get_height() - grown.get_height()))
         else:
-            self.screen.blit(score_surf, (x_score, 27))
+            self.screen.blit(score_surf, (x, 40))
 
-        # 二级信息：速度数值 + 分段进度条（形状也编码状态，不只靠颜色）
-        pygame.draw.line(
-            self.screen, COLOR_BOARD_EDGE, (260, 12), (260, cfg.hud_height - 12)
-        )
-        x_speed = 278
-        self.screen.blit(self._text["speed_label"], (x_speed, 9))
-        speed_surf = self._number(game.move_fps, "speed")
-        self.screen.blit(speed_surf, (x_speed + 34, 7))
-        span = cfg.max_speed - cfg.initial_speed
-        lit = 1 + round((game.move_fps - cfg.initial_speed) / span * (cfg.speed_segments - 1))
-        for i in range(cfg.speed_segments):
-            if i < lit:
-                color = COLOR_HEAD if (i == lit - 1 and self._speed_flash > 0) else COLOR_ACCENT
-            else:
-                color = COLOR_ACCENT_TRACK
-            pygame.draw.rect(
-                self.screen, color,
-                (x_speed + i * 13, 38, 10, 10), border_radius=2,
-            )
-
-        # 三级信息：音效状态（文字 + 图标，不只靠颜色）
-        sound_surf = self._text["sound_off"] if self._muted else self._text["sound_on"]
-        sx = width - cfg.padding - sound_surf.get_width()
-        self.screen.blit(sound_surf, (sx, 24))
-        pygame.draw.rect(
-            self.screen,
-            COLOR_TEXT_FAINT if self._muted else COLOR_ACCENT,
-            (sx - 16, 31, 9, 9), border_radius=2,
-        )
-
-    def _draw_footer(self) -> None:
-        cfg = self.config
-        y = cfg.footer_y + 8
-        self.screen.blit(self._text["hint"], (cfg.padding, y))
-        rule = self._text["rule"]
-        self.screen.blit(rule, (cfg.screen_width - cfg.padding - rule.get_width(), y))
-
-    def _build_card(self, game: SnakeGame) -> None:
-        key = (game.state, game.score)
-        if key == self._card_key:
-            return
-        self._card_key = key
-        won = game.state is GameState.WON
-        accent = COLOR_WIN if won else COLOR_LOSE
-        title = self.overlay_font.render(
-            "通关！" if won else "游戏结束", True, accent
-        )
-        score = self.ui_font.render(f"最终分数  {game.score}", True, COLOR_TEXT)
-        tip = self.tip_font.render(
-            "按 R 重新开始   ·   按 Q 退出", True, COLOR_TEXT_DIM
-        )
-        w = max(title.get_width(), score.get_width(), tip.get_width()) + 76
-        h = 136
-        card = pygame.Surface((w, h), pygame.SRCALPHA)
-        pygame.draw.rect(card, (26, 34, 44, 246), (0, 0, w, h), border_radius=14)
-        pygame.draw.rect(card, accent, (0, 0, w, h), width=2, border_radius=14)
-        card.blit(title, ((w - title.get_width()) // 2, 20))
-        card.blit(score, ((w - score.get_width()) // 2, 64))
-        card.blit(tip, ((w - tip.get_width()) // 2, 100))
-        self._card = card
-
-    def draw(self, game: SnakeGame) -> None:
-        """按 背景 → 食物 → 拾取反馈 → 蛇 → HUD 顺序绘制（不 flip）。"""
-        self.screen.blit(self._background, (0, 0))
-        self._draw_food(game)
-        self._draw_pulse()
-        self._draw_snake(game)
-        self._draw_hud(game)
-        self._draw_footer()
-
-    def draw_overlay(self, game: SnakeGame) -> None:
-        """结束/通关：整屏轻暗化 + 居中卡片淡入，替代原先的满屏文字。"""
-        self._build_card(game)
-        fade = self._fade
-        self._veil.set_alpha(int(110 * fade))
-        self.screen.blit(self._veil, (0, 0))
-        self._card.set_alpha(int(246 * fade))
-        _, by = self.config.board_origin
-        _, bh = self.config.board_size
-        cx = self.config.screen_width // 2
-        cy = by + bh // 2
+        x_best = 288
+        self.screen.blit(self._text["best"], (x_best, 8))
+        best = max(game.high_score, game.score)
         self.screen.blit(
-            self._card,
-            (cx - self._card.get_width() // 2, cy - self._card.get_height() // 2),
+            self.font_ui.render(str(best), True, COLOR_TEXT_DIM), (x_best, 42)
         )
+        pygame.draw.line(self.screen, COLOR_BOARD_EDGE, (360, 12),
+                         (360, cfg.hud_height - 12))
+
+        x_speed = 376
+        self.screen.blit(self._text["speed"], (x_speed, 8))
+        self.screen.blit(
+            self.font_ui.render(f"{game.move_fps:.1f} 格/秒", True, COLOR_TEXT),
+            (x_speed + 44, 6),
+        )
+        span = max(
+            1, game._max_speed - (game._initial_speed + self.config.speed_bonus)
+        )
+        lit = 1 + round(
+            (game.move_fps - (game._initial_speed + cfg.speed_bonus))
+            / span * (cfg.speed_segments - 1)
+        )
+        lit = max(0, min(cfg.speed_segments, lit))
+        for i in range(cfg.speed_segments):
+            color = COLOR_ACCENT_TRACK
+            if i < lit:
+                color = self._flash_color if self._flash > 0 else COLOR_ACCENT
+            pygame.draw.rect(self.screen, color,
+                             (x_speed + i * 13, 44, 10, 8), border_radius=2)
+
+        # 右侧：限时倒计时 / 状态效果
+        rx = width - cfg.padding
+        if game.time_left is not None:
+            label = self.font_label.render("剩余时间", True, COLOR_TEXT_DIM)
+            rx -= label.get_width()
+            self.screen.blit(label, (rx, 8))
+            value = self.font_ui.render(f"{math.ceil(game.time_left)}s", True,
+                                        COLOR_NEON_PINK)
+            self.screen.blit(value, (rx + label.get_width() - value.get_width(), 34))
+            rx -= 16
+        effects = game.effects.active()
+        if game.effects.shields:
+            effects = [(PowerUpKind.SHIELD, float(game.effects.shields))] + effects
+        for kind, amount in effects[:3]:
+            color = {
+                PowerUpKind.SLOW: COLOR_ICE,
+                PowerUpKind.SPEED: COLOR_PURPLE,
+                PowerUpKind.SHIELD: COLOR_ACCENT,
+            }[kind]
+            text = self.font_label.render(
+                f"{kind.name[:4]} {amount:.0f}s", True, color
+            )
+            rx -= text.get_width() + 6
+            self.screen.blit(text, (rx, 50))
+
+    def _draw_footer(self, ai_status: Optional["AiStatus"] = None) -> None:
+        cfg = self.config
+        y = cfg.footer_y + (cfg.footer_height - self.font_tip.get_height()) // 2
+        if ai_status is not None and cfg.control_mode in ("ai", "demo"):
+            label = (
+                f"AI {ai_status.algorithm} · {ai_status.status} · "
+                f"路径 {ai_status.path_length} · 探索 {ai_status.nodes_explored} · "
+                f"重规划 {ai_status.replans} · [F1] 玩家接管"
+            )
+            tip = load_font(13).render(label, True, COLOR_NEON_CYAN)
+            self.screen.blit(tip, (cfg.padding, y))
+        else:
+            self.screen.blit(self._text["hint"], (cfg.padding, y))
+        sound = self._text["sound_off"] if self._muted else self._text["sound_on"]
+        self.screen.blit(sound,
+                         (cfg.screen_width - cfg.padding - sound.get_width(), y))
+
+    def _draw_ai(self, ai_status: Optional["AiStatus"], game: SnakeGame) -> None:
+        """演示模式：搜索过的格子 + 当前规划路径 + 目标高亮。"""
+        if ai_status is None or self.config.control_mode not in ("ai", "demo"):
+            return
+        cfg = self.config
+        ox, oy = cfg.board_origin
+        size = cfg.cell_size
+        if self.config.ai_show_search:
+            for x, y in ai_status.explored:
+                if 0 <= x < cfg.grid_width and 0 <= y < cfg.grid_height:
+                    self.screen.blit(self._search_overlay,
+                                     (ox + x * size + 1, oy + y * size + 1))
+        if len(ai_status.path) > 1:
+            points = [self._cell_center(cell) for cell in ai_status.path]
+            pygame.draw.lines(self.screen, COLOR_NEON_CYAN, False, points, 2)
+        if game.food is not None:
+            cx, cy = self._cell_center(game.food.cell)
+            pygame.draw.circle(self.screen, COLOR_GOLD, (cx, cy),
+                               size // 2 - 1, width=1)
+
+    def _draw_replay_badge(self, replay_player: Optional["ReplayPlayer"]) -> None:
+        if replay_player is None:
+            return
+        cfg = self.config
+        text = load_font(16).render("REPLAY 回放中", True, COLOR_GOLD)
+        box = ((cfg.screen_width - text.get_width() - 24) // 2,
+               cfg.hud_height + 6, text.get_width() + 24, 26)
+        pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, box, border_radius=7)
+        pygame.draw.rect(self.screen, COLOR_GOLD, box, width=1, border_radius=7)
+        self.screen.blit(text, (box[0] + 12, box[1] + 5))
+        progress = replay_player.progress
+        bar = (box[0], box[1] + box[3] + 4, box[2], 4)
+        pygame.draw.rect(self.screen, COLOR_ACCENT_TRACK, bar, border_radius=2)
+        pygame.draw.rect(self.screen, COLOR_GOLD,
+                         (bar[0], bar[1], int(bar[2] * progress), bar[3]),
+                         border_radius=2)
+
+    def _draw_ambient(self) -> None:
+        """动态环境光：移动缓存光斑，不重建表面；减弱动效时直接跳过。"""
+        if self.config.reduce_motion or not self.config.show_glow:
+            return
+        width, height = self.config.screen_size
+        cx = int(width * 0.38 + math.sin(self._phase * 0.33) * width * 0.16)
+        cy = int(height * 0.42 + math.cos(self._phase * 0.27) * height * 0.14)
+        half = self._ambient.get_width() // 2
+        self._ambient.set_alpha(42)
+        self.screen.blit(self._ambient, (cx - half, cy - half))
+
+    def _draw_particles(self) -> None:
+        if self.config.show_particles and not self.config.reduce_motion:
+            self._particles.draw(self.screen, self._particle_cache)
+
+    def _draw_toast(self) -> None:
+        if not self._toast:
+            return
+        text = load_font(17).render(self._toast, True, COLOR_GOLD)
+        width = self.config.screen_width
+        box = ((width - text.get_width() - 32) // 2, 86,
+               text.get_width() + 32, 34)
+        pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, box, border_radius=8)
+        pygame.draw.rect(self.screen, COLOR_GOLD, box, width=1, border_radius=8)
+        self.screen.blit(text, (box[0] + 16, box[1] + 7))
+
+    def draw_game(self, game: SnakeGame,
+                  ai_status: Optional["AiStatus"] = None,
+                  replay_player: Optional["ReplayPlayer"] = None) -> None:
+        """按 背景 → 环境光 → 障碍 → AI 搜索 → 食物 → 道具 → 特效 → 蛇 → HUD 绘制。"""
+        # 抖动时把整帧画到缓存 Surface 再整体偏移，避免逐元素偏移造成错位。
+        target = self._real_screen
+        offset = (0, 0)
+        if self._shake > 0.0 and not self.config.reduce_motion:
+            magnitude = max(1, int(4 * self._shake))
+            offset = (random.randint(-magnitude, magnitude),
+                      random.randint(-magnitude, magnitude))
+            target = self._frame
+        self.screen = target
+        try:
+            target.fill(COLOR_WINDOW)
+            target.blit(self._background, (0, 0))
+            self._draw_ambient()
+            self._draw_obstacles(game)
+            self._draw_danger(game)
+            self._draw_ai(ai_status, game)
+            self._draw_food(game)
+            self._draw_powerup(game)
+            self._draw_pulse()
+            self._draw_snake(game)
+            self._draw_particles()
+            self._draw_hud(game)
+            self._draw_footer(ai_status)
+            self._draw_replay_badge(replay_player)
+            self._draw_toast()
+        finally:
+            self.screen = self._real_screen
+        if target is self._frame:
+            self._real_screen.fill(COLOR_WINDOW)
+            self._real_screen.blit(self._frame, offset)
+
+    def draw_veil(self, alpha: int = 150) -> None:
+        self._veil.set_alpha(alpha)
+        self.screen.blit(self._veil, (0, 0))
+
+    def draw_ready(self, remaining: float) -> None:
+        """READY 倒计时：3 / 2 / 1 用青色发光，最后 0.4 秒显示 GO。"""
+        self.draw_veil(120)
+        label = "GO!" if remaining <= 0.45 else str(max(1, math.ceil(remaining)))
+        color = COLOR_ACCENT if label != "GO!" else COLOR_GOLD
+        text = glow_text(self.font_title, label, color, color, 8)
+        cx = self.config.screen_width // 2
+        cy = self.config.screen_height // 2
+        self.screen.blit(
+            text, (cx - text.get_width() // 2, cy - text.get_height() // 2 - 30)
+        )
+        tip = self.font_tip.render("准备开始…", True, COLOR_TEXT_DIM)
+        self.screen.blit(tip, (cx - tip.get_width() // 2, cy + 30))
 
     @staticmethod
     def present() -> None:
         pygame.display.flip()
 
 
+# ========== UI 层：菜单 / 暂停 / 结算 / 设置 / 排行榜 ==========
+
+@dataclass
+class UiButton:
+    """一个可点击、可用键盘选中的按钮。"""
+
+    action: str
+    label: str
+    rect: Tuple[int, int, int, int]
+    color: Tuple[int, int, int] = COLOR_ACCENT
+    subtitle: str = ""
+    custom_draw: bool = False
+
+
+class UI:
+    """绘制所有非游戏界面并维护选中项；键盘与鼠标共用同一套按钮表。
+
+    每帧 rebuild 按钮表（只有几个按钮，开销可忽略），保证布局随窗口与
+    状态变化自动同步；选中项用索引记录，跨界面切换时重置为 0。
+    """
+
+    BUTTON_W = 300
+    BUTTON_H = 48
+
+    def __init__(self, config: Config, screen, renderer: Renderer) -> None:
+        self.config = config
+        self.screen = screen
+        self.renderer = renderer
+        self.buttons: List[UiButton] = []
+        self.selected = 0
+        self.mode_index = 0
+        self.lb_mode = GameMode.CLASSIC
+        self.settings_page = 0  # 0=游戏 1=控制 2=画面 3=显示
+        self.name_editing = False  # 玩家名文本输入模式
+
+    # ---- 交互 ----
+
+    def reset_selection(self) -> None:
+        self.selected = 0
+
+    def _clamp(self) -> None:
+        if not self.buttons:
+            self.selected = 0
+            return
+        self.selected = max(0, min(self.selected, len(self.buttons) - 1))
+
+    def move(self, delta: int) -> bool:
+        if not self.buttons:
+            return False
+        before = self.selected
+        self.selected = (self.selected + delta) % len(self.buttons)
+        return self.selected != before
+
+    def current_action(self) -> Optional[str]:
+        if not self.buttons:
+            return None
+        return self.buttons[self.selected].action
+
+    def action_at(self, pos: Tuple[int, int]) -> Optional[str]:
+        px, py = pos
+        for index, button in enumerate(self.buttons):
+            x, y, width, height = button.rect
+            if x <= px <= x + width and y <= py <= y + height:
+                self.selected = index
+                return button.action
+        return None
+
+    def hover_at(self, pos: Tuple[int, int]) -> bool:
+        px, py = pos
+        for index, button in enumerate(self.buttons):
+            x, y, width, height = button.rect
+            if x <= px <= x + width and y <= py <= y + height:
+                if self.selected != index:
+                    self.selected = index
+                    return True
+                return False
+        return False
+
+    def add_button(self, action: str, label: str, y: int, color=COLOR_ACCENT,
+                   subtitle: str = "", x: Optional[int] = None,
+                   width: Optional[int] = None) -> None:
+        bx = x if x is not None else (self.config.screen_width - (width or self.BUTTON_W)) // 2
+        self.buttons.append(UiButton(
+            action, label, (bx, y, width or self.BUTTON_W, self.BUTTON_H),
+            color, subtitle,
+        ))
+
+    # ---- 通用背景 ----
+
+    def _backdrop(self, title: str, subtitle: str, accent) -> None:
+        self.screen.fill(COLOR_WINDOW)
+        w, h = self.config.screen_size
+        for x in range(0, w, 36):
+            pygame.draw.line(self.screen, (15, 19, 32), (x, 0), (x, h))
+        for y in range(0, h, 36):
+            pygame.draw.line(self.screen, (15, 19, 32), (0, y), (w, y))
+        pygame.draw.rect(self.screen, accent, (0, 0, w, 4))
+        heading = glow_text(self.font_title(), title, COLOR_TEXT, accent, 4)
+        self.screen.blit(heading, ((w - heading.get_width()) // 2 - 4, 26))
+        sub = load_font(14).render(subtitle, True, COLOR_TEXT_DIM)
+        self.screen.blit(sub, ((w - sub.get_width()) // 2, 74))
+
+    @staticmethod
+    def font_title():
+        return load_font(38)
+
+    def _draw_buttons(self) -> None:
+        for index, button in enumerate(self.buttons):
+            if button.custom_draw:
+                # 设置行已经画好标签，这里只补选中态高亮边框
+                if index == self.selected:
+                    pygame.draw.rect(
+                        self.screen, button.color, button.rect, width=2,
+                        border_radius=9,
+                    )
+                continue
+            draw_neon_button(
+                self.screen, button.rect, button.label, load_font(19),
+                button.color, index == self.selected, button.subtitle,
+            )
+        self._clamp()
+
+    def _footer(self, text: str) -> None:
+        tip = load_font(14).render(text, True, COLOR_TEXT_FAINT)
+        self.screen.blit(
+            tip,
+            (self.config.screen_width // 2 - tip.get_width() // 2,
+             self.config.screen_height - 28),
+        )
+
+    # ---- 主菜单（截图 1：开始 / 模式 / 设置 / 排行榜 / 退出） ----
+
+    def draw_menu(self) -> None:
+        self.buttons = []
+        self._backdrop("NEON SNAKE", "SELECT AN OPTION", COLOR_NEON_PINK)
+        start_y = 92
+        step = 52
+        self.add_button("start", "开始游戏", start_y, COLOR_ACCENT, "START GAME")
+        self.add_button("modes", "游戏模式", start_y + step, COLOR_NEON_CYAN,
+                        "GAME MODE")
+        self.add_button("ai_demo", "AI 演示", start_y + step * 2, COLOR_ICE,
+                        "AI AUTO PLAY")
+        self.add_button("skins", "皮肤选择", start_y + step * 3, COLOR_NEON_PINK,
+                        "SKINS")
+        self.add_button("settings", "设置", start_y + step * 4, COLOR_GOLD,
+                        "SETTINGS")
+        self.add_button("leaderboard", "排行榜", start_y + step * 5, COLOR_PURPLE,
+                        "LEADERBOARD")
+        self.add_button("achievements", "成就", start_y + step * 6, COLOR_GOLD,
+                        "ACHIEVEMENTS")
+        self.add_button("replays", "录像回放", start_y + step * 7, COLOR_NEON_CYAN,
+                        "REPLAYS")
+        self.add_button("quit", "退出", start_y + step * 8, COLOR_FOOD, "QUIT")
+        self._draw_buttons()
+        self._footer("↑↓ 选择   ENTER 确认   游戏中 F1 切换 AI")
+
+    # ---- 模式选择（截图 3） ----
+
+    def draw_modes(self, mode_index: int) -> None:
+        self.buttons = []
+        self._backdrop("GAME MODE", "选择玩法", COLOR_NEON_CYAN)
+        y = 110
+        for index, (mode, info) in enumerate(MODE_INFO.items()):
+            self.add_button(
+                f"mode:{index}", info.label, y + index * 62, info.color, info.english
+            )
+        self.add_button("back", "返回主菜单", y + 4 * 62 + 8, COLOR_TEXT_DIM)
+        self.selected = max(0, min(self.selected, len(self.buttons) - 1))
+        # 右侧展示当前模式说明
+        detail = MODE_INFO[list(MODE_INFO)[mode_index]]
+        box = (self.config.padding, self.config.screen_height - 92,
+               self.config.screen_width - self.config.padding * 2, 56)
+        pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, box, border_radius=8)
+        pygame.draw.rect(self.screen, detail.color, box, width=1, border_radius=8)
+        text = load_font(15).render(detail.description, True, COLOR_TEXT)
+        self.screen.blit(text, (box[0] + 14, box[1] + 20))
+        self._draw_buttons()
+
+    # ---- 暂停界面（截图 1：继续 / 重开 / 返回菜单） ----
+
+    def draw_pause(self, game: SnakeGame) -> None:
+        self.buttons = []
+        self.renderer.draw_game(game)
+        self.renderer.draw_veil(170)
+        self.screen.blit(
+            glow_text(self.font_title(), "PAUSED", COLOR_TEXT, COLOR_NEON_CYAN, 6),
+            ((self.config.screen_width - 210) // 2 - 4, 108),
+        )
+        info = load_font(19).render(
+            f"{MODE_INFO[game.mode].label}  ·  分数 {game.score}", True, COLOR_TEXT_DIM
+        )
+        self.screen.blit(info, ((self.config.screen_width - info.get_width()) // 2, 158))
+        self.add_button("resume", "继续游戏", 200, COLOR_ACCENT)
+        self.add_button("restart", "重新开始", 260, COLOR_GOLD)
+        self.add_button("menu", "返回菜单", 320, COLOR_TEXT_DIM)
+        self._draw_buttons()
+        self._footer("ESC 继续游戏   ·   F1 关闭/开启 AI")
+
+    # ---- 结算界面（截图 1：最终得分 / 最高纪录 / 游戏时长 / 再战） ----
+
+    def draw_game_over(self, game: SnakeGame, leaderboard: Leaderboard,
+                       new_record: bool) -> None:
+        self.buttons = []
+        self.renderer.draw_game(game)
+        self.renderer.draw_veil(180)
+        won = game.state is GameState.WON
+        accent = COLOR_WIN if won else COLOR_LOSE
+        title = "YOU WIN!" if won else "GAME OVER"
+        title_surf = glow_text(self.font_title(), title, COLOR_TEXT, accent, 6)
+        self.screen.blit(title_surf,
+                         ((self.config.screen_width - title_surf.get_width()) // 2 - 4, 84))
+        # 数据卡片
+        box = (self.config.padding + 30, 148,
+               self.config.screen_width - (self.config.padding + 30) * 2, 128)
+        pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, box, border_radius=12)
+        pygame.draw.rect(self.screen, accent, box, width=2, border_radius=12)
+        best = leaderboard.best(game.mode)
+        rows = [
+            ("最终得分", str(game.score), COLOR_ACCENT),
+            ("最高纪录", str(best), COLOR_GOLD if new_record else COLOR_TEXT),
+            ("游戏时长", f"{game.elapsed:.1f} 秒", COLOR_TEXT),
+            ("结束原因", game.death_reason or ("通关" if won else "—"), COLOR_TEXT_DIM),
+        ]
+        for index, (label, value, color) in enumerate(rows):
+            y = box[1] + 14 + index * 28
+            left = load_font(16).render(label, True, COLOR_TEXT_DIM)
+            right = load_font(17).render(value, True, color)
+            self.screen.blit(left, (box[0] + 20, y))
+            self.screen.blit(right, (box[0] + box[2] - 20 - right.get_width(), y))
+        if new_record:
+            badge = load_font(15).render("★ 新纪录", True, COLOR_GOLD)
+            self.screen.blit(badge, ((self.config.screen_width - badge.get_width()) // 2, 282))
+        self.add_button("again", "再来一局", 312, COLOR_ACCENT)
+        self.add_button("menu", "返回菜单", 372, COLOR_TEXT_DIM)
+        self._draw_buttons()
+
+    # ---- 设置界面（截图 1：音量 / 画面效果 / 键位 / 难度） ----
+
+    def draw_settings(self, settings: SettingsStore) -> None:
+        self.buttons = []
+        self._backdrop("SETTINGS", "设置", COLOR_GOLD)
+        tabs = [("游戏", 0), ("控制", 1), ("画面", 2), ("显示", 3), ("AI", 4)]
+        tab_w = 120
+        for index, (label, page) in enumerate(tabs):
+            rect = (self.config.screen_width // 2 - 320 + index * 128, 96, tab_w, 34)
+            self.buttons.append(UiButton(
+                f"tab:{page}", label, rect,
+                COLOR_GOLD if self.settings_page == page else COLOR_TEXT_DIM,
+            ))
+        if self.settings_page == 0:
+            self._setting_row(0, "主音量", f"{int(settings.data['master_volume'] * 100)}%",
+                              "vol_master")
+            self._setting_row(1, "音效音量", f"{int(settings.data['sfx_volume'] * 100)}%",
+                              "vol_sfx")
+            self._setting_row(2, "游戏难度",
+                              DIFFICULTIES[int(settings.data["difficulty"])].label,
+                              "difficulty")
+            speed = next((label for value, label in SPEED_BONUSES
+                          if value == int(settings.data["speed_bonus"])), "标准")
+            self._setting_row(3, "游戏速度", speed, "speed")
+        elif self.settings_page == 1:
+            schemes = ["方向键 / WASD", "仅 WASD", "IJKL"]
+            self._setting_row(0, "键位方案", schemes[int(settings.data["key_scheme"])],
+                              "keys")
+            self._setting_row(1, "玩家名称", str(settings.data["player_name"]),
+                              "player_name")
+            self._setting_row(2, "音效开关", "M 键随时切换", "sfx_toggle", editable=False)
+        elif self.settings_page == 2:
+            self._setting_row(0, "网格线", "开" if settings.data["show_grid"] else "关",
+                              "grid")
+            self._setting_row(1, "发光效果", "开" if settings.data["show_glow"] else "关",
+                              "glow")
+            self._setting_row(2, "粒子特效",
+                              "开" if settings.data["show_particles"] else "关",
+                              "particles")
+            self._setting_row(3, "减少动态效果",
+                              "开" if settings.data["reduce_motion"] else "关",
+                              "reduce_motion")
+        elif self.settings_page == 3:
+            resolution = RESOLUTIONS[int(settings.data["resolution_index"])][1]
+            self._setting_row(0, "分辨率", resolution, "resolution")
+            skin = next((item for item in SKINS
+                         if item.code == settings.data["skin"]), SKINS[0])
+            self._setting_row(1, "皮肤主题", skin.name, "skin")
+        else:
+            modes = {"player": "玩家控制", "ai": "AI 自动", "demo": "AI 演示"}
+            self._setting_row(
+                0, "控制模式", modes.get(str(settings.data["control_mode"]), "玩家控制"),
+                "control_mode",
+            )
+            self._setting_row(
+                1, "AI 难度",
+                AI_ALGORITHMS[int(settings.data["ai_difficulty"])][1], "ai_difficulty",
+            )
+            self._setting_row(
+                2, "显示搜索过程",
+                "开" if settings.data["ai_show_search"] else "关", "ai_show_search",
+            )
+            self._setting_row(
+                3, "自动录制",
+                "开" if settings.data["auto_record"] else "关", "auto_record",
+            )
+            self._setting_row(
+                4, "回放速度", f"{int(settings.data['replay_speed'])}x", "replay_speed",
+            )
+        self.add_button("back", "返回", self.config.screen_height - 92, COLOR_TEXT_DIM)
+        self._draw_buttons()
+        if self.settings_page == 4:
+            self._footer("游戏中按 F1 / Tab 可随时关闭或开启 AI   ·   ESC 返回")
+        else:
+            self._footer("← → 调整数值   ENTER 切换   玩家名用 ENTER 编辑   ESC 返回")
+
+    def _setting_row(self, row: int, label: str, value: str, action: str,
+                     editable: bool = True) -> None:
+        y = 160 + row * 66
+        rect = (self.config.padding + 20, y,
+                self.config.screen_width - (self.config.padding + 20) * 2, 52)
+        pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, rect, border_radius=9)
+        pygame.draw.rect(self.screen, COLOR_BOARD_EDGE, rect, width=1, border_radius=9)
+        left = load_font(17).render(label, True, COLOR_TEXT)
+        self.screen.blit(left, (rect[0] + 16, y + 17))
+        right = load_font(17).render(value, True, COLOR_GOLD)
+        self.screen.blit(right, (rect[0] + rect[2] - 16 - right.get_width(), y + 17))
+        if editable:
+            self.buttons.append(UiButton(
+                action, f"{label}  {value}", rect, COLOR_GOLD, custom_draw=True,
+            ))
+
+    # ---- 排行榜（截图 1：主菜单含排行榜） ----
+
+    def draw_leaderboard(self, leaderboard: Leaderboard) -> None:
+        self.buttons = []
+        self._backdrop("HIGH SCORES", "排行榜", COLOR_PURPLE)
+        modes = list(MODE_INFO)
+        for index, mode in enumerate(modes):
+            rect = (self.config.padding + index * 150, 96, 142, 32)
+            self.buttons.append(UiButton(
+                f"lb:{index}", MODE_INFO[mode].label, rect,
+                MODE_INFO[mode].color if mode is self.lb_mode else COLOR_TEXT_DIM,
+            ))
+        records = leaderboard.records(self.lb_mode)
+        box = (self.config.padding + 10, 146,
+               self.config.screen_width - (self.config.padding + 10) * 2, 268)
+        pygame.draw.rect(self.screen, COLOR_PANEL, box, border_radius=10)
+        pygame.draw.rect(self.screen, COLOR_BOARD_EDGE, box, width=1, border_radius=10)
+        header = load_font(15).render("名次    玩家        分数      时长      日期",
+                                     True, COLOR_TEXT_DIM)
+        self.screen.blit(header, (box[0] + 22, box[1] + 16))
+        for index in range(leaderboard.MAX_RECORDS):
+            y = box[1] + 54 + index * 40
+            if index < len(records):
+                record = records[index]
+                color = COLOR_GOLD if index == 0 else COLOR_TEXT
+                name = str(record.get("player_name", "PLAYER"))[:10]
+                line = (
+                    f"{index + 1:>2}    {name:<10}"
+                    f"{int(record.get('score', 0)):<8}"
+                    f"{float(record.get('duration', 0)):>5.1f}s   "
+                    f"{record.get('date', '')}"
+                )
+                self.screen.blit(load_font(15).render(line, True, color),
+                                 (box[0] + 22, y))
+            else:
+                self.screen.blit(load_font(15).render("—", True, COLOR_TEXT_FAINT),
+                                 (box[0] + 22, y))
+        self.add_button("back", "返回主菜单", self.config.screen_height - 78,
+                        COLOR_TEXT_DIM)
+        self._draw_buttons()
+
+    # ---- 成就系统 ----
+
+    def draw_achievements(self, achievements: Optional["AchievementSystem"]) -> None:
+        self.buttons = []
+        self._backdrop("ACHIEVEMENTS", "成就系统", COLOR_GOLD)
+        padding = self.config.padding + 20
+        width = self.config.screen_width - padding * 2
+        for index, definition in enumerate(ACHIEVEMENTS):
+            y = 106 + index * 62
+            unlocked = achievements is not None and achievements.has(definition.code)
+            rect = (padding, y, width, 52)
+            accent = COLOR_GOLD if unlocked else COLOR_BOARD_EDGE
+            pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, rect, border_radius=9)
+            pygame.draw.rect(self.screen, accent, rect, width=1, border_radius=9)
+            icon = "★" if unlocked else "☆"
+            label = load_font(16).render(
+                f"{icon} {definition.name}   {definition.description}",
+                True, COLOR_TEXT if unlocked else COLOR_TEXT_DIM,
+            )
+            self.screen.blit(label, (padding + 14, y + 17))
+            if unlocked and achievements is not None:
+                date = load_font(12).render(achievements.unlocked[definition.code][:10],
+                                            True, COLOR_GOLD)
+                self.screen.blit(date, (padding + width - date.get_width() - 12, y + 20))
+        if achievements is not None:
+            summary = achievements.summary()
+            stats = load_font(13).render(
+                f"累计 {int(summary['games_played'])} 局 · "
+                f"食物 {int(summary['total_foods'])} · "
+                f"最佳生存 {summary['best_survival']:.1f}s · "
+                f"平均分 {summary['avg_score']:.0f}",
+                True, COLOR_TEXT_FAINT,
+            )
+            self.screen.blit(stats, (padding + 6, 484))
+        self.add_button("back", "返回主菜单", self.config.screen_height - 78,
+                        COLOR_TEXT_DIM)
+        self._draw_buttons()
+
+    # ---- 皮肤系统 ----
+
+    def draw_skins(self, settings: SettingsStore) -> None:
+        self.buttons = []
+        self._backdrop("SKINS", "皮肤选择 · 蛇身 / 食物 / 棋盘", COLOR_NEON_PINK)
+        current = str(settings.data["skin"])
+        skin = next((item for item in SKINS if item.code == current), SKINS[0])
+        cx = self.config.screen_width // 2
+        # 实时预览：与游戏内同样的圆角蛇身 + 食物光点
+        for index in range(6):
+            shade = skin.head if index == 5 else (
+                skin.body if index % 2 else skin.body_alt
+            )
+            pygame.draw.rect(
+                self.screen, shade, (cx - 150 + index * 34, 112, 30, 30),
+                border_radius=7,
+            )
+        pygame.draw.circle(self.screen, skin.food, (cx + 116, 127), 9)
+        pygame.draw.circle(self.screen, skin.food_hi, (cx + 113, 124), 3)
+        tip = load_font(12).render("当前预览", True, COLOR_TEXT_DIM)
+        self.screen.blit(tip, (cx - tip.get_width() // 2, 146))
+
+        padding = self.config.padding + 10
+        gap = 12
+        card_w = (self.config.screen_width - padding * 2 - gap * 2) // 3
+        for index, item in enumerate(SKINS):
+            column, row = index % 3, index // 3
+            x = padding + column * (card_w + gap)
+            y = 180 + row * 108
+            rect = (x, y, card_w, 96)
+            selected = item.code == current
+            pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, rect, border_radius=10)
+            pygame.draw.rect(
+                self.screen, item.body if selected else COLOR_BOARD_EDGE,
+                rect, width=2 if selected else 1, border_radius=10,
+            )
+            self.screen.blit(load_font(15).render(item.name, True, COLOR_TEXT),
+                             (x + 10, y + 10))
+            self.screen.blit(load_font(11).render(item.english, True, COLOR_TEXT_DIM),
+                             (x + 10, y + 32))
+            for swatch_index, color in enumerate(
+                (item.head, item.body, item.food, item.board)
+            ):
+                pygame.draw.rect(
+                    self.screen, color,
+                    (x + 10 + swatch_index * 24, y + 56, 20, 20), border_radius=4,
+                )
+            self.buttons.append(UiButton(
+                f"skin:{index}", item.name, rect, item.body, custom_draw=True,
+            ))
+        self.add_button("back", "返回主菜单", self.config.screen_height - 74,
+                        COLOR_TEXT_DIM)
+        self._draw_buttons()
+        self._footer("点击卡片切换皮肤   ENTER 确认   也可在设置 → 显示 中切换")
+
+    # ---- 录像回放列表 ----
+
+    def draw_replays(self, replay_store: Optional["ReplayStore"]) -> None:
+        self.buttons = []
+        self._backdrop("REPLAYS", "录像回放 · 输入序列与随机种子存档", COLOR_NEON_CYAN)
+        entries = replay_store.all(8) if replay_store is not None else []
+        padding = self.config.padding + 20
+        width = self.config.screen_width - padding * 2
+        if not entries:
+            empty = load_font(17).render("暂无录像，完成一局后自动保存", True,
+                                         COLOR_TEXT_DIM)
+            self.screen.blit(empty, ((self.config.screen_width - empty.get_width()) // 2,
+                                     180))
+        for index, entry in enumerate(entries):
+            y = 104 + index * 48
+            rect = (padding, y, width, 42)
+            accent = COLOR_GOLD if entry.won else COLOR_BOARD_EDGE
+            pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, rect, border_radius=8)
+            pygame.draw.rect(self.screen, accent, rect, width=1, border_radius=8)
+            label = (
+                f"#{entry.id:<3} {entry.created_at[5:16]}  "
+                f"{MODE_INFO[self._mode_from_name(entry.mode)].label}  "
+                f"得分 {entry.score:<5} 步数 {entry.steps:<5} "
+                f"{entry.player_name}  [{entry.control_mode}]"
+            )
+            self.screen.blit(load_font(14).render(label, True, COLOR_TEXT),
+                             (padding + 12, y + 12))
+            self.buttons.append(UiButton(
+                f"replay:{entry.id}", label, rect, COLOR_NEON_CYAN, custom_draw=True,
+            ))
+        self.add_button("back", "返回主菜单", self.config.screen_height - 74,
+                        COLOR_TEXT_DIM)
+        self._draw_buttons()
+        self._footer("点击录像回放   ESC 结束回放   回放使用原始种子与动作序列")
+
+    @staticmethod
+    def _mode_from_name(name: str) -> GameMode:
+        return next((mode for mode in GameMode if mode.name.lower() == name),
+                    GameMode.CLASSIC)
+
+    def draw(self, state: GameState, game: SnakeGame, settings: SettingsStore,
+             leaderboard: Leaderboard, new_record: bool = False,
+             show_modes: bool = False,
+             achievements: Optional["AchievementSystem"] = None,
+             ai_status: Optional["AiStatus"] = None,
+             replay_player: Optional["ReplayPlayer"] = None,
+             replay_store: Optional["ReplayStore"] = None) -> None:
+        """按状态分发到对应界面。"""
+        if state is GameState.MENU:
+            self.draw_modes(self.mode_index) if show_modes else self.draw_menu()
+        elif state is GameState.SETTINGS:
+            self.draw_settings(settings)
+        elif state is GameState.LEADERBOARD:
+            self.draw_leaderboard(leaderboard)
+        elif state is GameState.ACHIEVEMENTS:
+            self.draw_achievements(achievements)
+        elif state is GameState.SKINS:
+            self.draw_skins(settings)
+        elif state is GameState.REPLAY:
+            self.draw_replays(replay_store)
+        elif state is GameState.PAUSED:
+            self.draw_pause(game)
+        elif state in (GameState.GAME_OVER, GameState.WON):
+            self.draw_game_over(game, leaderboard, new_record)
+        elif state is GameState.READY:
+            self.renderer.draw_game(game, ai_status, replay_player)
+            self.renderer.draw_ready(game.ready_remaining)
+        elif state is GameState.PLAYING:
+            self.renderer.draw_game(game, ai_status, replay_player)
+
+
 # ========== 驱动层 ==========
 
-def build_key_bindings() -> Dict[int, Direction]:
-    """把物理按键映射成「转向动作」；规则层只读动作，不认识具体按键。"""
+def _powerup_color(kind: PowerUpKind):
+    """道具类型到视觉色的唯一映射，供拾取反馈与 HUD 共用。"""
     return {
+        PowerUpKind.SLOW: COLOR_ICE,
+        PowerUpKind.SPEED: COLOR_PURPLE,
+        PowerUpKind.SHIELD: COLOR_ACCENT,
+    }.get(kind, COLOR_ACCENT)
+
+
+def build_key_bindings(scheme: int) -> Dict[int, Direction]:
+    """按键映射为「转向动作」；规则层只读动作，不认识具体按键。"""
+    bindings: Dict[int, Direction] = {
         pygame.K_UP: Direction.UP,
-        pygame.K_w: Direction.UP,
         pygame.K_DOWN: Direction.DOWN,
-        pygame.K_s: Direction.DOWN,
         pygame.K_LEFT: Direction.LEFT,
-        pygame.K_a: Direction.LEFT,
         pygame.K_RIGHT: Direction.RIGHT,
-        pygame.K_d: Direction.RIGHT,
     }
+    if scheme in (0, 1):
+        bindings.update({
+            pygame.K_w: Direction.UP, pygame.K_s: Direction.DOWN,
+            pygame.K_a: Direction.LEFT, pygame.K_d: Direction.RIGHT,
+        })
+    if scheme == 2:
+        bindings.update({
+            pygame.K_i: Direction.UP, pygame.K_k: Direction.DOWN,
+            pygame.K_j: Direction.LEFT, pygame.K_l: Direction.RIGHT,
+        })
+    return bindings
+
+
+def toggle_control_mode(config: Config, settings: SettingsStore,
+                        ai: "AiController", renderer: "Renderer", sfx: "Sfx",
+                        last_ai_mode: str) -> str:
+    """游戏内热键：AI 自动寻路 ↔ 玩家控制，随时可切换。
+
+    last_ai_mode 记录上次使用的 AI 类型（ai / demo），关闭后再开启会恢复原类型。
+    返回切换后的控制模式字符串。
+    """
+    if ControlMode(config.control_mode).is_ai:
+        config.control_mode = ControlMode.PLAYER.value
+        message = "AI 已关闭 · 玩家接管"
+    else:
+        config.control_mode = last_ai_mode
+        message = ("AI 自动寻路已开启" if last_ai_mode == ControlMode.AI.value
+                   else "AI 演示已开启 · 显示搜索")
+    settings.data["control_mode"] = config.control_mode
+    ai.reset()
+    renderer.on_notice(message)
+    sfx.play("toggle")
+    return config.control_mode
+
+
+def data_directory() -> Path:
+    """返回排行榜/设置文件的保存目录。
+
+    开发时沿用脚本目录；PyInstaller 打包后 __file__ 指向临时解压目录，
+    若继续用它会在退出时丢失存档，因此改用 exe 所在目录。
+    目录不可写（如装在 Program Files）时回退到用户AppData目录。
+    """
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+    else:
+        base = Path(__file__).resolve().parent
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        probe = base / ".neon_snake_write_test"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return base
+    except OSError:
+        fallback = Path(
+            os.environ.get("APPDATA") or os.path.expanduser("~")
+        ) / "NeonSnake"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 def parse_args(argv: Optional[Sequence[str]] = None):
-    parser = argparse.ArgumentParser(description="贪吃蛇 Snake")
-    parser.add_argument(
-        "--frames", type=int, default=0,
-        help="运行 N 帧后退出（0 = 持续运行）；供无头自检使用",
-    )
+    parser = argparse.ArgumentParser(description="NEON SNAKE")
+    parser.add_argument("--frames", type=int, default=0,
+                        help="运行 N 帧后退出（0 = 持续运行）；供无头自检使用")
     parser.add_argument("--shot", help="配合 --frames 将最后一帧保存为 PNG")
+    parser.add_argument("--ai", action="store_true", help="以 AI 自动寻路启动")
+    parser.add_argument("--demo", action="store_true",
+                        help="以 AI 演示模式启动（显示搜索过程）")
+    parser.add_argument("--replay", type=int, nargs="?", const=0, default=None,
+                        help="启动后直接播放录像编号，0 表示最新一局")
+    parser.add_argument("--state", choices=["menu", "modes", "settings", "leaderboard",
+                                            "achievements", "skins", "replay",
+                                            "playing", "paused", "gameover"],
+                        help="指定起始界面，供无头自检截图使用")
     args = parser.parse_args(argv)
     if args.frames < 0 or (args.shot and not args.frames):
         parser.error("--shot 需要配合正数 --frames")
     return args
 
 
+def _force_state(game: SnakeGame, target: str, ui: UI,
+                 leaderboard: Leaderboard) -> None:  # noqa: ARG001 - 自检签名统一
+    """自检用：把游戏直接切换到指定界面，便于逐屏截图。"""
+    if target == "menu":
+        game.show_menu()
+    elif target == "modes":
+        game.show_menu()
+    elif target == "settings":
+        game.open_settings()
+    elif target == "leaderboard":
+        game.open_leaderboard()
+    elif target == "achievements":
+        game.open_achievements()
+    elif target == "skins":
+        game.open_skins()
+    elif target == "replay":
+        game.open_replays()
+    elif target in ("playing", "paused", "gameover"):
+        game.start(GameMode.CLASSIC)
+        if target == "playing":
+            game.begin()
+        elif target == "paused":
+            game.begin()
+            game.pause()
+        else:
+            game.begin()
+            game.state = GameState.GAME_OVER
+            game.death_reason = "撞上边界"
+            game.score = 120
+            game.elapsed = 24.6
+            # 自检不应污染真实排行榜数据
+            game.high_score = max(leaderboard.best(GameMode.CLASSIC), game.score)
+    ui.reset_selection()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """单一主循环：每帧排空事件 → 按固定步长更新 → 绘制 → flip。"""
+    """单一主循环：事件 → 固定步长更新 → 绘制 → flip。"""
     if pygame is None:
         raise SystemExit("未检测到 pygame，请先运行: pip install pygame")
     args = parse_args(argv)
     config = Config()
 
-    pygame.mixer.pre_init(AUDIO_RATE, -16, 1, 512)  # 与合成波形的格式一致
-    pygame.init()  # 内部已包含 display / font / mixer 初始化
+    data_dir = data_directory()
+    settings = SettingsStore(JsonStore(data_dir / "snake_settings.json"))
+    settings.apply_to(config)
+    if args.ai or args.demo:
+        config.control_mode = "demo" if args.demo else "ai"
+        settings.data["control_mode"] = config.control_mode
+    database = SqliteStore(data_dir / "snake.db")
+    leaderboard = Leaderboard(database)
+    migrated = leaderboard.migrate_from_json(data_dir / "snake_data.json")
+    achievements = AchievementSystem(database)
+    replay_store = ReplayStore(database)
+    recorder = ReplayRecorder()
+    ai = AiController(config)
+
+    pygame.mixer.pre_init(AUDIO_RATE, -16, 1, 512)
+    pygame.init()
     screen = pygame.display.set_mode(config.screen_size)
-    pygame.display.set_caption("贪吃蛇 Snake")
+    pygame.display.set_caption("NEON SNAKE")
     clock = pygame.time.Clock()
     renderer = Renderer(config, screen)
+    ui = UI(config, screen, renderer)
     sfx = Sfx(config)
     renderer.set_muted(sfx.muted)
     game = SnakeGame(config)
-    bindings = build_key_bindings()
+    game.high_score = leaderboard.best(game.mode)
+    bindings = build_key_bindings(config.key_scheme)
+    current_scheme = config.key_scheme
+    current_cell_size = config.cell_size
+    last_ai_mode = (config.control_mode if ControlMode(config.control_mode).is_ai
+                    else ControlMode.AI.value)
+    show_modes = False
+    new_record = False
+    replay_mode = False
+    replay_player: Optional[ReplayPlayer] = None
+    if migrated:
+        print(f"已从 snake_data.json 迁移 {migrated} 条成绩到 SQLite")
+
+    if args.state:
+        _force_state(game, args.state, ui, leaderboard)
+        show_modes = args.state == "modes"
+
+    main_game = game
+
+    def handle_action(action: Optional[str]) -> None:
+        nonlocal show_modes, game, replay_mode, replay_player
+        if not action:
+            return
+        if action.startswith("replay:"):
+            entry = replay_store.get(int(action.split(":")[1]))
+            if entry is None:
+                return
+            replay_player = ReplayPlayer(entry, config)
+            game = replay_player.game
+            replay_mode = True
+            recorder.reset()
+            ai.reset()
+            ui.reset_selection()
+            return
+        show_modes = _dispatch(
+            action, game, ui, config, settings, sfx,
+            leaderboard, show_modes, renderer,
+        )
+
+    def stop_replay() -> None:
+        nonlocal game, replay_mode, replay_player
+        replay_mode = False
+        replay_player = None
+        game = main_game
+        game.to_menu()
+        ui.reset_selection()
+
+    if args.replay is not None:
+        entry = replay_store.get(args.replay) if args.replay > 0 \
+            else next(iter(replay_store.all(1)), None)
+        if entry is not None:
+            handle_action(f"replay:{entry.id}")
+        else:
+            game.open_replays()
 
     accumulator = 0.0
     last_speed = game.move_fps
     frame = 0
     try:
         while True:
-            # 1) 每帧排空事件队列（含结束画面），避免窗口卡成「未响应」；
-            #    钳制 dt，防止拖窗/断点后一次性补跑大量逻辑步导致瞬间死亡。
             dt = min(clock.tick(config.render_fps) / 1000.0, config.max_frame_dt)
+            # 设置页改动控制模式后，记住要恢复的 AI 类型
+            if ControlMode(config.control_mode).is_ai:
+                last_ai_mode = config.control_mode
+            # 设置里切换键位方案后立刻重建映射（键盘或鼠标改的都生效）
+            if config.key_scheme != current_scheme:
+                bindings = build_key_bindings(config.key_scheme)
+                current_scheme = config.key_scheme
+            # 分辨率档位变化后同步显示面与所有尺寸相关缓存
+            if config.cell_size != current_cell_size:
+                screen = pygame.display.set_mode(config.screen_size)
+                renderer.set_screen(screen)
+                ui.screen = screen
+                current_cell_size = config.cell_size
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     return 0
+
+                if event.type == pygame.MOUSEMOTION and game.is_ui_state():
+                    ui.hover_at(event.pos)
+                    continue
+
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 \
+                        and game.is_ui_state():
+                    action = ui.action_at(event.pos)
+                    if action is not None:
+                        sfx.play("click")
+                        handle_action(action)
+                    continue
+
                 if event.type != pygame.KEYDOWN:
+                    continue
+
+                # 玩家名编辑模式：先接管键盘，避免触发菜单导航
+                if ui.name_editing:
+                    name = str(settings.data["player_name"])
+                    if event.key in (pygame.K_RETURN, pygame.K_ESCAPE):
+                        ui.name_editing = False
+                        settings.persist()
+                        sfx.play("toggle")
+                    elif event.key == pygame.K_BACKSPACE:
+                        settings.data["player_name"] = name[:-1]
+                    elif event.unicode and event.unicode.isprintable() \
+                            and len(name) < 12:
+                        settings.data["player_name"] = name + event.unicode
                     continue
 
                 if event.key == pygame.K_m:
                     renderer.set_muted(sfx.toggle_mute())
                     continue
 
-                if game.state is GameState.PLAYING:
-                    if event.key == pygame.K_ESCAPE:
-                        return 0
+                state = game.state
+
+                # ---- 游戏内热键：F1 / Tab 随时关闭或开启 AI 自动寻路 ----
+                if event.key in (pygame.K_F1, pygame.K_TAB) \
+                        and not replay_mode \
+                        and state in (GameState.READY, GameState.PLAYING,
+                                      GameState.PAUSED):
+                    if ControlMode(config.control_mode).is_ai:
+                        last_ai_mode = config.control_mode
+                    toggle_control_mode(config, settings, ai, renderer, sfx,
+                                        last_ai_mode)
+                    continue
+
+                # ---- UI 状态：键盘导航 ----
+                if state in (GameState.MENU, GameState.SETTINGS,
+                             GameState.LEADERBOARD, GameState.ACHIEVEMENTS,
+                             GameState.SKINS, GameState.REPLAY, GameState.PAUSED,
+                             GameState.GAME_OVER, GameState.WON):
+                    if event.key in (pygame.K_UP, pygame.K_w):
+                        if ui.move(-1):
+                            sfx.play("click", cooldown=0.04)
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        if ui.move(1):
+                            sfx.play("click", cooldown=0.04)
+                    elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+                        action = ui.current_action()
+                        if action is not None:
+                            sfx.play("confirm")
+                            handle_action(action)
+                    elif event.key in (pygame.K_LEFT, pygame.K_a,
+                                       pygame.K_RIGHT, pygame.K_d):
+                        delta = -1 if event.key in (pygame.K_LEFT, pygame.K_a) else 1
+                        action = ui.current_action()
+                        if action and state is GameState.SETTINGS:
+                            if _adjust_setting(action, delta, settings, config, sfx,
+                                               renderer):
+                                sfx.play("toggle")
+                    elif event.key == pygame.K_ESCAPE:
+                        if state is GameState.PAUSED:
+                            game.resume()
+                            renderer.on_restart()
+                        elif state is GameState.SETTINGS or state is GameState.LEADERBOARD:
+                            game.close_settings() if state is GameState.SETTINGS \
+                                else game.close_leaderboard()
+                        elif state is GameState.ACHIEVEMENTS:
+                            game.close_achievements()
+                        elif state is GameState.SKINS:
+                            game.close_skins()
+                        elif state is GameState.REPLAY:
+                            game.close_replays()
+                        elif show_modes:
+                            show_modes = False
+                            ui.reset_selection()
+                        elif state in (GameState.GAME_OVER, GameState.WON):
+                            game.to_menu()
+                            ui.reset_selection()
+                    continue
+
+                # ---- 游戏中 ----
+                if state is GameState.PLAYING:
+                    if event.key == pygame.K_ESCAPE or event.key == pygame.K_p:
+                        if replay_mode:
+                            stop_replay()
+                        else:
+                            game.pause()
+                        ui.reset_selection()
+                        sfx.play("toggle")
+                        continue
+                    if replay_mode or config.control_mode != "player":
+                        continue
                     direction = bindings.get(event.key)
                     if direction is not None and game.queue_turn(direction):
+                        recorder.record(game.step_count + 1, direction.name)
+                        renderer.on_turn()
                         sfx.play("turn", cooldown=0.045)
-                else:
-                    if event.key == pygame.K_r:
-                        game.reset()
-                        accumulator = 0.0
-                        last_speed = game.move_fps
-                        renderer.on_restart()
-                        sfx.play("restart")
-                    elif event.key in (pygame.K_q, pygame.K_ESCAPE):
-                        return 0
 
-            # 2) 固定步长推进规则，渲染帧率与移动速度互不干扰。
+            # ---- READY 倒计时期间也允许 ESC 返回主菜单 ----
+            if game.state is GameState.READY:
+                for event in pygame.event.get():
+                    if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                        game.to_menu()
+                        ui.reset_selection()
+                        sfx.play("toggle")
+                        break
+
+            if game.state is GameState.READY:
+                before = math.ceil(game.ready_remaining)
+                game.ready_remaining -= dt
+                after = math.ceil(game.ready_remaining)
+                if before != after and after > 0:
+                    sfx.play("countdown")
+                if game.ready_remaining <= 0.0:
+                    game.begin()
+                    sfx.play("go")
+                    accumulator = 0.0
+                    last_speed = game.move_fps
+
+            # 新局开始前设定随机种子并启动录制；种子是回放确定性的前提
+            if game.state is GameState.READY and not replay_mode \
+                    and not recorder.active:
+                seed = random.randrange(1, 2 ** 31 - 1)
+                game.start(game.mode, game.difficulty, seed=seed)
+                recorder.start(
+                    game, seed, config, str(settings.data["player_name"]),
+                    config.control_mode,
+                )
+                ai.reset()
+
+            # ---- 固定步长推进 ----
             if game.state is GameState.PLAYING:
                 accumulator += dt
                 steps = 0
-                while accumulator >= game.move_interval and steps < config.max_catchup_steps:
-                    accumulator -= game.move_interval
-                    result = game.step()
+                step_interval = game.move_interval
+                if replay_mode and replay_player is not None:
+                    step_interval = game.move_interval / replay_player.speed
+                while accumulator >= step_interval \
+                        and steps < config.max_catchup_steps:
+                    accumulator -= step_interval
+                    if replay_mode and replay_player is not None:
+                        if replay_player.done:
+                            stop_replay()
+                            break
+                        previous_body = list(game.snake.body)
+                        step_result = replay_player.advance()
+                        if step_result is None:
+                            stop_replay()
+                            break
+                    else:
+                        # AI 在固定步前进前决定方向；与玩家输入共用转向缓冲接口
+                        if ControlMode(config.control_mode).is_ai:
+                            direction = ai.decide(game)
+                            if direction is not None and game.queue_turn(direction):
+                                recorder.record(game.step_count + 1, direction.name)
+                                renderer.on_turn()
+                        previous_body = list(game.snake.body)
+                        step_result = game.step()
                     steps += 1
+                    renderer.on_step(previous_body, game.snake.body,
+                                     game.move_interval)
 
-                    ended = result.state is not GameState.PLAYING
-                    if result.ate_food:
-                        renderer.on_eat(game.snake.head)
-                        # 通关那一步只播胜利音，避免与拾取音叠加成突兀的和弦
-                        if not ended:
-                            sfx.play_eat(game.move_interval * 0.8)
+                    if step_result.ate_food:
+                        renderer.on_eat(game.snake.head,
+                                        step_result.food_kind is FoodKind.GOLDEN)
+                        if not game.is_over():
+                            if step_result.food_kind is FoodKind.GOLDEN:
+                                sfx.play("golden")
+                            else:
+                                sfx.play_eat(game.move_interval * 0.8)
+                    if step_result.got_powerup is not None:
+                        renderer.on_powerup(game.snake.head,
+                                            _powerup_color(step_result.got_powerup))
+                        sfx.play("shield" if step_result.got_powerup
+                                 is PowerUpKind.SHIELD else "powerup")
+                    if step_result.shield_blocked:
+                        renderer.on_shield()
+                        sfx.play("shield")
                     if game.move_fps != last_speed:
-                        # 提速与拾取总是同一步发生，因此只给视觉高亮、不叠加音效
                         last_speed = game.move_fps
                         renderer.on_speed_up()
-                    if ended:
-                        renderer.on_end(result.state)
-                        sfx.play("win" if result.state is GameState.WON else "game_over")
+                    if not replay_mode:
+                        unlocked = achievements.check(game, at_end=game.is_over())
+                        for item in unlocked:
+                            renderer.on_achievement(item.name)
+                        if unlocked:
+                            achievements.clear_new()
+                            sfx.play("confirm")
+
+                    if game.is_over() or (replay_player is not None
+                                          and replay_player.done):
+                        if replay_mode:
+                            stop_replay()
+                        else:
+                            renderer.on_end(game.snake.head)
+                            sfx.play("time_up" if step_result.time_up else
+                                     "win" if game.state is GameState.WON else "game_over")
+                            entry = recorder.finish(game)
+                            if entry is not None and config.auto_record:
+                                replay_store.save(entry)
+                            new_record, _ = leaderboard.submit(
+                                game.mode, game.score, game.elapsed,
+                                str(settings.data["player_name"]) or "PLAYER",
+                            )
+                            achievements.record_end(game)
+                            game.high_score = leaderboard.best(game.mode)
                         accumulator = 0.0
+                        ui.reset_selection()
                         break
                 if steps == config.max_catchup_steps:
-                    accumulator = 0.0  # 丢弃积压，避免追帧「死亡螺旋」
+                    accumulator = 0.0
 
-            # 3) 推进反馈计时、绘制后统一提交一帧。
+            # ---- 绘制 ----
             renderer.update(dt)
-            renderer.draw(game)
-            if game.state is not GameState.PLAYING:
-                renderer.draw_overlay(game)
+            ui.draw(game.state, game, settings, leaderboard, new_record,
+                    show_modes, achievements, ai.status, replay_player,
+                    replay_store)
             renderer.present()
 
             frame += 1
             if args.frames and frame >= args.frames:
                 if args.shot:
                     pygame.image.save(screen, args.shot)
-                print(f"RUN OK frames={frame}")
+                print(f"RUN OK frames={frame} state={game.state.name}")
                 return 0
     finally:
+        settings.persist()
+        database.close()
         pygame.quit()
+
+
+def _dispatch(action: str, game: SnakeGame, ui: UI, config: Config,
+              settings: SettingsStore, sfx: Sfx, leaderboard: Leaderboard,
+              show_modes: bool, renderer: Renderer) -> bool:
+    """处理按钮动作；返回是否仍处于模式选择页。"""
+    state = game.state
+
+    if action == "quit":
+        # 只请求退出，由 main 的 finally 统一持久化设置并关闭 pygame
+        raise SystemExit(0)
+
+    if action == "start":
+        game.start(list(MODE_INFO)[ui.mode_index], config.difficulty)
+        game.high_score = leaderboard.best(game.mode)
+        renderer.on_restart()
+        ui.reset_selection()
+        return False
+
+    if action == "modes":
+        ui.reset_selection()
+        return True
+
+    if action == "back":
+        if state is GameState.SETTINGS:
+            game.close_settings()
+        elif state is GameState.LEADERBOARD:
+            game.close_leaderboard()
+        elif state is GameState.ACHIEVEMENTS:
+            game.close_achievements()
+        elif state is GameState.SKINS:
+            game.close_skins()
+        elif state is GameState.REPLAY:
+            game.close_replays()
+        else:
+            game.to_menu()
+        ui.reset_selection()
+        return False
+
+    if action.startswith("mode:"):
+        index = int(action.split(":")[1])
+        ui.mode_index = index
+        game.start(list(MODE_INFO)[index], config.difficulty)
+        game.high_score = leaderboard.best(game.mode)
+        renderer.on_restart()
+        ui.reset_selection()
+        return False
+
+    if action == "settings":
+        game.open_settings()
+        ui.reset_selection()
+        return False
+
+    if action == "leaderboard":
+        game.open_leaderboard()
+        ui.lb_mode = game.mode
+        ui.reset_selection()
+        return False
+
+    if action == "achievements":
+        game.open_achievements()
+        ui.reset_selection()
+        return False
+
+    if action == "skins":
+        game.open_skins()
+        ui.reset_selection()
+        return False
+
+    if action == "replays":
+        game.open_replays()
+        ui.reset_selection()
+        return False
+
+    if action == "ai_demo":
+        config.control_mode = "demo"
+        settings.data["control_mode"] = "demo"
+        settings.apply_to(config)
+        settings.persist()
+        game.start(GameMode.CLASSIC, config.difficulty)
+        renderer.on_restart()
+        ui.reset_selection()
+        return False
+
+    if action.startswith("skin:"):
+        index = int(action.split(":")[1])
+        if 0 <= index < len(SKINS):
+            settings.data["skin"] = SKINS[index].code
+            settings.apply_to(config)
+            settings.persist()
+            renderer.refresh_settings()
+        return False
+
+    if action == "player_name":
+        ui.name_editing = True
+        return False
+
+    if action.startswith("lb:"):
+        ui.lb_mode = list(MODE_INFO)[int(action.split(":")[1])]
+        return False
+
+    if action == "resume":
+        game.resume()
+        ui.reset_selection()
+        return False
+
+    if action == "restart" or action == "again":
+        game.restart()
+        renderer.on_restart()
+        ui.reset_selection()
+        return False
+
+    if action == "menu":
+        game.to_menu()
+        ui.reset_selection()
+        return False
+
+    if action.startswith("tab:"):
+        ui.settings_page = int(action.split(":")[1])
+        ui.reset_selection()
+        return False
+
+    # 设置项：左右键在 main 循环中单独处理，这里只处理「回车切换」
+    if state is GameState.SETTINGS:
+        _toggle_setting(action, settings, config, sfx, renderer)
+    return False
+
+
+def _toggle_setting(action: str, settings: SettingsStore, config: Config,
+                    sfx: Sfx, renderer: Renderer) -> None:
+    """回车：布尔项直接切换；数值项按一步递增。"""
+    data = settings.data
+    if action == "vol_master":
+        data["master_volume"] = round(
+            min(1.0, float(data["master_volume"]) + 0.1), 2
+        )
+    elif action == "vol_sfx":
+        data["sfx_volume"] = round(min(1.0, float(data["sfx_volume"]) + 0.1), 2)
+    elif action == "difficulty":
+        data["difficulty"] = (int(data["difficulty"]) + 1) % len(DIFFICULTIES)
+    elif action == "keys":
+        data["key_scheme"] = (int(data["key_scheme"]) + 1) % 3
+    elif action == "grid":
+        data["show_grid"] = not bool(data["show_grid"])
+    elif action == "glow":
+        data["show_glow"] = not bool(data["show_glow"])
+    elif action == "particles":
+        data["show_particles"] = not bool(data["show_particles"])
+    elif action == "reduce_motion":
+        data["reduce_motion"] = not bool(data["reduce_motion"])
+    elif action == "speed":
+        values = [value for value, _ in SPEED_BONUSES]
+        current = int(data["speed_bonus"])
+        index = values.index(current) if current in values else 0
+        data["speed_bonus"] = values[(index + 1) % len(values)]
+    elif action == "resolution":
+        data["resolution_index"] = (int(data["resolution_index"]) + 1) % len(RESOLUTIONS)
+    elif action == "skin":
+        codes = [skin.code for skin in SKINS]
+        current = str(data["skin"])
+        index = codes.index(current) if current in codes else 0
+        data["skin"] = codes[(index + 1) % len(codes)]
+    elif action == "control_mode":
+        modes = ("player", "ai", "demo")
+        current = str(data["control_mode"])
+        index = modes.index(current) if current in modes else 0
+        data["control_mode"] = modes[(index + 1) % len(modes)]
+    elif action == "ai_difficulty":
+        data["ai_difficulty"] = (int(data["ai_difficulty"]) + 1) % len(AI_ALGORITHMS)
+    elif action == "ai_show_search":
+        data["ai_show_search"] = not bool(data["ai_show_search"])
+    elif action == "auto_record":
+        data["auto_record"] = not bool(data["auto_record"])
+    elif action == "replay_speed":
+        current = int(data["replay_speed"])
+        index = REPLAY_SPEEDS.index(current) if current in REPLAY_SPEEDS else 0
+        data["replay_speed"] = REPLAY_SPEEDS[(index + 1) % len(REPLAY_SPEEDS)]
+    else:
+        return
+    settings.apply_to(config)
+    settings.persist()
+    sfx.refresh_volume()
+    renderer.refresh_settings()
+
+
+def _adjust_setting(action: str, delta: int, settings: SettingsStore,
+                    config: Config, sfx: Sfx, renderer: Renderer) -> bool:
+    """左右键：调整设置值；返回是否发生变化。"""
+    data = settings.data
+    if action == "vol_master":
+        value = float(data["master_volume"]) + 0.1 * delta
+        data["master_volume"] = round(max(0.0, min(1.0, value)), 2)
+    elif action == "vol_sfx":
+        value = float(data["sfx_volume"]) + 0.1 * delta
+        data["sfx_volume"] = round(max(0.0, min(1.0, value)), 2)
+    elif action == "difficulty":
+        data["difficulty"] = (int(data["difficulty"]) + delta) % len(DIFFICULTIES)
+    elif action == "keys":
+        data["key_scheme"] = (int(data["key_scheme"]) + delta) % 3
+    elif action in ("grid", "glow"):
+        data[action] = not bool(data[action])
+    elif action == "particles":
+        data["show_particles"] = not bool(data["show_particles"])
+    elif action == "reduce_motion":
+        data["reduce_motion"] = not bool(data["reduce_motion"])
+    elif action == "speed":
+        values = [value for value, _ in SPEED_BONUSES]
+        current = int(data["speed_bonus"])
+        index = values.index(current) if current in values else 0
+        data["speed_bonus"] = values[(index + delta) % len(values)]
+    elif action == "resolution":
+        data["resolution_index"] = (
+            int(data["resolution_index"]) + delta
+        ) % len(RESOLUTIONS)
+    elif action == "skin":
+        codes = [skin.code for skin in SKINS]
+        current = str(data["skin"])
+        index = codes.index(current) if current in codes else 0
+        data["skin"] = codes[(index + delta) % len(codes)]
+    elif action == "control_mode":
+        modes = ("player", "ai", "demo")
+        current = str(data["control_mode"])
+        index = modes.index(current) if current in modes else 0
+        data["control_mode"] = modes[(index + delta) % len(modes)]
+    elif action == "ai_difficulty":
+        data["ai_difficulty"] = (int(data["ai_difficulty"]) + delta) % len(AI_ALGORITHMS)
+    elif action in ("ai_show_search", "auto_record"):
+        data[action] = not bool(data[action])
+    elif action == "replay_speed":
+        current = int(data["replay_speed"])
+        index = REPLAY_SPEEDS.index(current) if current in REPLAY_SPEEDS else 0
+        data["replay_speed"] = REPLAY_SPEEDS[(index + delta) % len(REPLAY_SPEEDS)]
+    else:
+        return False
+    settings.apply_to(config)
+    settings.persist()
+    sfx.refresh_volume()
+    renderer.refresh_settings()
+    return True
 
 
 if __name__ == "__main__":

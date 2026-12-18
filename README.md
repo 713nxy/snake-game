@@ -1,94 +1,134 @@
-# 🐍 贪吃蛇 (Snake Game)
+# 🐍 NEON SNAKE
 
-基于 Python + Pygame 的经典贪吃蛇小游戏。**规则与显示彻底解耦**，采用固定步长的单一游戏循环。本次更新重做了界面布局、配色、信息层级与交互反馈，并新增一整套程序化合成音效；**原有玩法与核心功能保持不变**。
+基于 Python + Pygame 的完整流程贪吃蛇。保留经典玩法的同时，扩展为多界面、四模式、带道具与 AI 自动寻路的单文件游戏；排行榜、成就与录像使用 SQLite 持久化，并可打包为免 Python 环境的 Windows 可执行文件。
 
-## ✨ 功能特性
+## 📸 截图
 
-### 玩法（保持不变）
-- 🎮 **流畅控制**：方向键 / WASD 转向；转向缓冲队列（最多 2 个）解决快速连按导致 180° 掉头撞死自己的问题。
-- 🍎 **计分与成长**：每颗食物 +10 分，蛇身增长一格。
-- ⚡ **动态难度**：初始 8 格/秒，每累计 50 分提速 1 格/秒，上限 20 格/秒。
-- 🏆 **通关判定**：30×20 棋盘（600 格）被蛇填满时触发通关提示，而不是卡死；撞墙或撞到自身则游戏结束。
-- 🔄 **重开**：结束画面按 `R` 重新开始，`Q` / `ESC` 退出。
-
-### 界面（本次更新）
-- 窗口 628×524，拆成「顶栏 64px → 棋盘区 → 底栏 32px」三段；棋盘四周 14px 内边距 + 圆角描边，HUD 文字不再压在网格上。
-- 统一深蓝灰背景 + 青绿主强调 + 珊瑚红点缀，网格线降到低对比度，最亮的颜色只留给分数、蛇头和食物。
-- **信息层级**（顶栏从左到右）：品牌「贪吃蛇 / SNAKE」→ 分数（大号青绿数字 + 小标签）→ 速度（「8 格/秒」具体数值 + 10 段进度条，数字与形状双重编码）→ 音效状态。
-- 底栏常驻键位提示与「每颗食物 +10 分 · 分数越高速度越快」；结束画面改为居中圆角卡片（标题、最终分数、键位提示）+ 0.28s 淡入。
-- **交互反馈**：食物柔光与高光点、拾取瞬间扩散环、分数放大回弹、蛇头朝向点随方向旋转、提速时进度条新增段高亮。
-
-### 音效（本次新增）
-- **无需任何音频文件**：运行时用同一个合成器生成 22.05kHz / 16-bit 单声道波形（正弦基频 + 少量二次谐波），音高取自 C 大调五声音阶，任意组合都和声协调。
-- 总线音量 `master_volume × sfx_volume²`（滑块按平方映射为线性增益），每个音效只设分组相对增益；起音/收音包络消除硬起硬停的爆音。
-- 只在**状态变化**时触发（合法转向、拾取、死亡/通关、重开、静音切换），带 cooldown 节流且与移动间隔挂钩；连续拾取用两个音高变体轮换，避免高速时叠成噪音；提速与通关刻意不叠加音效。
-- `M` 键静音，顶栏同步显示「音效 开/关」；无音频设备时自动静默降级，不影响游戏。
-
-### 工程与可维护性
-- 五层结构（`snake.py` 单文件）：`Config` 配置层 → 规则层 `Direction / Snake / GameState / StepResult / SnakeGame` → 音频层 `Sfx` → 渲染层 `Renderer` → 驱动层 `main`。**规则层完全不依赖 pygame**，可在无窗口环境直接做逻辑测试。
-- 60 FPS 单一循环：每帧排空事件 → 钳制 dt（上限 0.05s）→ 固定步长累加器推进规则 → 绘制 → 一次 `flip()`；单帧最多补跑 3 步防止追帧「死亡螺旋」。渲染帧率与移动速度互不干扰。
-- 静态网格、背景、文案预渲染或按内容变化缓存；`deque` + 集合让蛇身增删与自撞检测为 O(1)；`_free_cells` 集合保证食物永不与蛇身重叠、无空格即判定通关。
-- 缺少 pygame 时给出 `pip install pygame` 友好提示；`--frames` / `--shot` 提供无头自检钩子。
-
-## 📸 游戏截图（当前版本）
-
-游戏中 HUD 与结束卡片：
+游戏中（AI 演示模式，底栏显示寻路状态）：
 
 ![游戏中界面](docs/screenshot-play.png)
 
-![游戏结束卡片](docs/screenshot-gameover.png)
+结算界面（最终得分 / 最高纪录 / 时长 / 结束原因）：
 
-## 🛠️ 环境要求
+![游戏结束界面](docs/screenshot-gameover.png)
 
-- Python 3.8 或更高版本
-- Pygame 2.0 或更高版本（使用 `border_radius`、`mixer.Sound(buffer=...)` 等 2.0 特性；已在 pygame 2.6.1 / Python 3.12 验证）
-- 可选：系统中有支持中文的字体文件（微软雅黑 / 黑体 / 宋体 / PingFang / Noto CJK / 文泉驿等），用于 HUD 中文显示
-- 可选：可用的音频输出设备；无设备时游戏照常运行，只是没有声音
+## 🚀 快速开始
 
-## 🚀 安装与运行
+### 方式 A：免 Python 运行（适合发给朋友）
+
+1. 下载发布页的 `NeonSnake-免Python运行包.zip`，或按下方「打包 exe」自行生成。
+2. 解压到桌面或任意**可写文件夹**（不要直接在压缩包里双击）。
+3. 双击 `NeonSnake.exe` 即可开始，无需安装 Python 或 pygame。
+
+- 仅支持 **Windows 64 位**；首次启动需解压运行库，约数秒属正常现象。
+- SmartScreen 提示「未知发布者」时，点「更多信息 → 仍要运行」；杀毒软件误报时加信任即可。
+
+### 方式 B：源码运行
 
 ```bash
 pip install pygame
 python snake.py
 ```
 
-若使用 conda / 虚拟环境，先激活对应环境再执行 `python snake.py`（主程序文件名就是 `snake.py`）。
+环境要求：Python 3.9+，pygame 2.6.1 已验证（代码只用 typing 旧式泛型，兼容 3.9）。无音频设备时音效自动静默降级，不影响游戏。
+
+## ✨ 功能特性
+
+### 游戏流程与模式
+
+- 完整状态机：`MENU / READY / PLAYING / PAUSED / SETTINGS / LEADERBOARD / ACHIEVEMENTS / SKINS / REPLAY / GAME_OVER / WON`；开局有 3-2-1 倒计时。
+- 四种玩法：**经典**（随分数加速）、**障碍**（随机墙壁，出生点安全）、**限时**（60 秒倒计时，黄金食物奖励时间）、**生存**（持续加速，危险区逐步收缩）。
+- 难度三档（轻松 / 标准 / 硬核），速度四档微调（-2 / 0 / +2 / +4），分辨率三档（20 / 24 / 30px 格子），运行中切换即时生效。
+- 主菜单 9 项：开始游戏、游戏模式、AI 演示、皮肤选择、设置、排行榜、成就、录像回放、退出。
+
+### 食物与道具
+
+- 普通食物 +10；限时黄金食物 +30；减速冰晶、加速闪电、护盾（抵挡一次死亡）。
+- 独立的 `Food` / `PowerUp` / `EffectManager`，道具逻辑不堆在 `step()` 分支里。
+
+### AI 自动寻路与录像回放
+
+- 三种策略：普通 = **BFS 最短路**，困难 = **A\* 启发式**，专家 = **哈密顿安全回路**（覆盖整盘并闭合；障碍阻断时自动降级为 A\*）。
+- 目标变化或路径失败即重新规划；搜索会避开边界、障碍、危险区与蛇身，并用「尾格可达」检测防止把自己困死；无路可走时选空位最多的安全方向绕行。
+- 底栏实时显示 `AI 算法 / 状态 / 路径长度 / 探索节点 / 重规划次数`；演示模式叠加搜索格、规划路径与目标圈。
+- **游戏中按 `F1` 或 `Tab` 可随时关闭 AI 并接管，再按一次恢复上次的 AI 类型**（AI 自动 / AI 演示）。
+- 录像按逻辑步记录 `{"frame": n, "action": "UP"}`，连同 seed、配置与规则版本（`RULE_VERSION = "2.1"`）存入 SQLite `replays` 表。食物候选使用稳定排序，回放可做到得分、步数、蛇身与食物位置完全一致。
+
+### 排行榜、成就与皮肤
+
+- SQLite 替代内存/JSON 保存成绩：`player_records(id, player_name, score, duration, game_mode, created_at)`；另有 `achievements`、`stats`、`replays` 表。旧的 `snake_data.json` 成绩会自动迁移。
+- 六项成就：第一次吃食物、首次 100 分、蛇长 50 节、经典 500 分、单局吃 10 个食物、限时模式零死亡通关。
+- 累计局数、累计食物、最佳分数、最佳生存时间、平均分统计；排行榜显示玩家名，设置中可编辑玩家名（最多 12 字符）。
+- 六套皮肤同时切换蛇身、食物与棋盘配色；设置中可关闭粒子特效或开启「减少动态效果」。
+
+### 画面、音效与工程
+
+- 蛇身插值与转向弹性、对象池粒子、动态环境光、扩散环与危险区遮罩缓存、分数动画、速度条高亮、屏幕震动与死亡渐隐。
+- 程序化合成音效，无需音频文件；`M` 键随时静音；`master_volume × sfx_volume²` 总线增益，起音/收音包络防爆音，触发带节流。
+- 单文件分层：`Config` → 规则层（`Direction / Snake / SnakeGame / Food / PowerUp / EffectManager / PathFinder / AiController`）→ 数据层（`SqliteStore / Leaderboard / AchievementSystem / SettingsStore / ReplayStore`）→ 音频层 `Sfx` → 渲染/UI 层 → 驱动层 `main`。**规则层不依赖 pygame**，可在无窗口环境下直接做逻辑测试。
+- 60 FPS 单一循环：排空事件 → 钳制 dt → 固定步长推进 → 绘制 → 一次 `flip()`；单帧最多补跑若干步防止追帧「死亡螺旋」。
 
 ## ⌨️ 操作说明
 
-| 按键 | 作用 |
-| --- | --- |
-| 方向键 / WASD | 转向（仅游戏中） |
-| `M` | 音效开 / 关（任意时刻） |
-| `ESC` | 退出（游戏中或结束画面） |
-| `R` | 重新开始（仅结束画面） |
-| `Q` | 退出（仅结束画面） |
+| 场景 | 按键 | 作用 |
+| --- | --- | --- |
+| 游戏中（玩家控制） | 方向键 / WASD | 转向；键位方案可在设置中改为仅 WASD 或 IJKL |
+| 游戏中 | `F1` / `Tab` | 切换 AI 自动寻路 ↔ 玩家控制，带状态提示 |
+| 游戏中 | `ESC` / `P` | 暂停 |
+| 暂停界面 | `ESC` | 继续游戏；界面另有「重新开始 / 返回菜单」按钮 |
+| 菜单 / 各界面 | `↑` `↓` 或 `W` `S` | 选择项；鼠标也可直接点击 |
+| 菜单 / 各界面 | `Enter` / `空格` | 确认 |
+| 设置界面 | `←` `→` 或 `A` `D` | 调整当前数值项 |
+| 任意时刻 | `M` | 音效开 / 关 |
+| 设置-控制页 | `Enter` | 进入/结束玩家名编辑 |
 
-## 🔊 音量与音效调整
+所有菜单与按钮均支持鼠标点击；按 `ESC` 从子界面返回上一级。
 
-在 `snake.py` 的 `Config` 中调整 `master_volume`（默认 0.80，总音量）与 `sfx_volume`（默认 0.85，音效滑块）；各音效的音符、时长与相对增益集中在 `SOUND_RECIPES`，音高表在 `NOTE`。
+## 💾 存档与数据位置
 
-## 🧪 无头自检
+- 源码运行：保存在 `snake.py` 同目录。
+- 打包运行：保存在 `NeonSnake.exe` 同目录；若该目录不可写（如 Program Files），自动回退到 `%APPDATA%\NeonSnake`。
+- 涉及文件：`snake.db`（成绩 / 成就 / 统计 / 录像）、`snake_settings.json`（设置）。
+- 换电脑时复制这两个文件即可带走进度。**这些文件含个人数据，已加入 `.gitignore`，不会提交到仓库。**
 
-不打开窗口即可跑通主循环、绘制与字体链路，并保存最后一帧 PNG：
+## 🧪 无头自检与启动参数
 
 ```bash
 # Linux / macOS / Git Bash
-SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python snake.py --frames 120 --shot frame.png
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy python snake.py --frames 120 --state playing --shot frame.png
 ```
 
 ```powershell
 # Windows PowerShell
-$env:SDL_VIDEODRIVER="dummy"; $env:SDL_AUDIODRIVER="dummy"; python snake.py --frames 120 --shot frame.png
+$env:SDL_VIDEODRIVER="dummy"; $env:SDL_AUDIODRIVER="dummy"; python snake.py --frames 120 --state playing --shot frame.png
 ```
 
-成功时输出 `RUN OK frames=120`。`--frames 0`（默认）为持续运行。
+成功时输出 `RUN OK frames=120`。常用参数：
+
+| 参数 | 作用 |
+| --- | --- |
+| `--frames N` | 运行 N 帧后退出；`--shot FILE` 保存最后一帧 PNG（需配合正数 `--frames`） |
+| `--state NAME` | 直接显示指定界面：`menu / modes / settings / leaderboard / achievements / skins / replay / playing / paused / gameover` |
+| `--ai` | 以 AI 自动模式启动 |
+| `--demo` | 以 AI 演示模式启动（显示搜索过程） |
+| `--replay N` | 播放指定 ID 的录像；`N=0` 播放最新一条 |
+
+无参数启动为常规玩家控制模式。
+
+## 📦 打包 exe
+
+```bash
+pip install pyinstaller
+python -m PyInstaller --onefile --windowed --clean --noconfirm --name NeonSnake snake.py
+```
+
+产物在 `dist/NeonSnake.exe`。与 `README.txt` 一起压缩成 `NeonSnake-免Python运行包.zip` 即可发送给朋友。`dist/`、`build/`、`*.spec` 与 zip 均为本地构建产物，已加入 `.gitignore`。
 
 ## ⚠️ 必要注意事项
 
-- **字体**：刻意不使用 `pygame.font.match_font()` / `SysFont()`。pygame 2.6.1 在 Windows 上会扫描注册表字体项，其 `sysfont.py` 假定值为字符串，遇到整数值（REG_DWORD）会抛 `TypeError`。代码改为按字体文件路径直接加载（`_font_directories()` + `FONT_FILENAMES`），全部找不到时回退 pygame 自带字体——此时中文可能显示为方块，但**不会崩溃**。
-- **音效**：全部为程序化合成，无外部音频资源；`mixer` 初始化失败（无音频设备、远程桌面等）时音效自动禁用。
-- **CLI 约束**：`--shot` 必须配合正数 `--frames`，否则参数解析会报错退出。
-- **逻辑测试**：未安装 pygame 时仍可 `import snake` 测试规则层，但**运行游戏窗口必须安装 pygame**。
-- 所有可玩性参数集中在 `Config`；修改 `cell_size` / `grid_width` / `grid_height` 会同步影响窗口尺寸与通关判定。
-- 仓库内 `code/`、`code2/` 为独立的课程练习文件，与游戏主程序无关。
+- **字体**：刻意不使用 `pygame.font.match_font()` / `SysFont()`。pygame 2.6.1 在 Windows 上会扫描注册表字体项，`sysfont.py` 假定其值为字符串，遇到 REG_DWORD 会抛 `TypeError`。代码改为按字体文件路径加载（`_font_directories()` + `FONT_FILENAMES`），全部找不到时回退 pygame 自带字体——中文可能显示为方块，但不会崩溃。
+- **音效**：全部程序化合成，无外部音频资源；无音频设备/远程桌面时自动禁用，不影响游戏。
+- **SQLite**：需要对存档目录有写权限；若不可写会自动回退到用户目录，排行榜仍可用。
+- **回放确定性**：依赖随机种子、稳定候选排序与规则版本号；游戏逻辑变更后应提升 `RULE_VERSION`，旧录像可能不再可重放。
+- **逻辑测试**：未安装 pygame 时仍可 `import snake` 测试规则层，但运行窗口必须安装 pygame。
+- `code/`、`code2/` 为独立课程练习文件，`docs/*.miora` 为设计稿，均与游戏主程序无关。
