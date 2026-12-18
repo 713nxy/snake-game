@@ -93,7 +93,7 @@ class SettingActionTests(unittest.TestCase):
 
 
 class TailReachableTests(unittest.TestCase):
-    """AI：吃食物（蛇会增长）时尾格不会腾空，不应被当作逃生目标。"""
+    """AI：不增长时检查尾格逃生通道；增长时改为评估可达空间面积。"""
 
     def test_tail_reachable_will_grow(self):
         game, _ = make_game(seed=3)
@@ -103,17 +103,26 @@ class TailReachableTests(unittest.TestCase):
         params = inspect.signature(finder.tail_reachable).parameters
         self.assertIn("will_grow", params, "tail_reachable 缺少 will_grow 参数")
 
-    def test_growing_treats_tail_as_blocked(self):
-        """增长时尾格仍被占用，不应被判为可达逃生点。"""
+    def test_growing_uses_space_instead_of_tail_target(self):
+        """增长时不再要求到达旧尾格，开阔区域应允许吃食物。"""
         game, _ = make_game(seed=5)
         finder = S.PathFinder(game.config)
-        # 构造一条蛇，尾格与新头相邻但不增长时可达
-        game.snake.body = [(5, 5), (5, 6), (6, 6), (6, 5)]
-        # (6,5) 是尾格；从 (5,5) 出发，不增长时尾格可腾空
+        body = [(5, 5), (5, 6), (6, 6), (6, 5)]
+        game.snake.body = deque(body)
+        game.snake._occupied = set(body)
         reachable_no_grow = finder.tail_reachable(game, (5, 5), will_grow=False)
         reachable_grow = finder.tail_reachable(game, (5, 5), will_grow=True)
         self.assertTrue(reachable_no_grow, "不增长时尾格应可达")
-        self.assertFalse(reachable_grow, "增长时尾格不应被当作逃生目标")
+        self.assertTrue(reachable_grow, "开阔区域增长应安全，不能因到不了尾格而拒绝吃食物")
+
+    def test_growing_into_tiny_pocket_is_unsafe(self):
+        """增长后空间不足以容纳蛇身时仍应拒绝。"""
+        game, _ = make_game(seed=5)
+        finder = S.PathFinder(game.config)
+        game.obstacles = {(4, 5), (6, 5), (5, 4), (5, 6)}
+        game.snake.body = deque([(5, 5), (1, 1), (1, 2)])
+        game.snake._occupied = set(game.snake.body)
+        self.assertFalse(finder.tail_reachable(game, (5, 5), will_grow=True))
 
 
 class AiPathCacheTests(unittest.TestCase):

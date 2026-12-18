@@ -26,6 +26,7 @@ build/
 NeonSnake-免Python运行包.zip
 
 # 本地存档与用户数据（成绩属于个人隐私，不入库）
+logs/
 snake.db
 snake_settings.json
 snake_data.json
