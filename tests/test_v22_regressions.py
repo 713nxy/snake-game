@@ -143,7 +143,8 @@ class ControlModeAndReplayTests(unittest.TestCase):
 
 class RuleVersionTests(unittest.TestCase):
     def test_rule_version_bumped(self):
-        self.assertEqual(S.RULE_VERSION, "2.3")
+        # 2.4：难度曲线改渐近（move_interval 变化）+ 连击倍率计分
+        self.assertEqual(S.RULE_VERSION, "2.4")
 
 
 if __name__ == "__main__":

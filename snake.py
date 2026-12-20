@@ -58,7 +58,17 @@ Color = Tuple[int, int, int]
 
 # 录像重放时校验规则版本；规则或随机生成方式变动时递增，避免旧录像错位。
 # 2.3：护盾逃生统一结算食物/道具、AI 尾格评估改为空间面积、四档策略权重评分。
-RULE_VERSION = "2.3"
+# 2.4：难度曲线改平滑渐近（move_interval 随之变化），连击倍率计入得分。
+# 注意：move_interval 同时驱动限时倒计时、道具/黄金食物 TTL 与效果计时，
+# 因此速度公式变化会让旧录像重放过程错位，必须递增版本号、拒绝回放旧录像。
+RULE_VERSION = "2.4"
+
+# 连击计分：窗口内连续吃食物时倍率逐档 +0.25，2.0 倍封顶，避免分数无界膨胀。
+COMBO_MULTIPLIER_STEP = 0.25
+COMBO_MULTIPLIER_CAP = 2.0
+# 连击窗口：吃到食物后允许间隔的逻辑步数。旧语义要求「相邻两步都吃到食物」，
+# 实战几乎不可达，倍率与 combo_10 成就形同虚设；改为步数窗口让连击可经营。
+COMBO_WINDOW_STEPS = 14
 
 # ========== 视觉常量：深蓝黑底 + 青绿主色 + 品红/青蓝霓虹点缀 ==========
 # 只把最亮的霓虹色留给标题、选中项与拾取物，其余靠明度分层，避免满屏高饱和。
@@ -177,6 +187,7 @@ class Config:
     resolution_index: int = 1        # 索引 RESOLUTIONS
     show_particles: bool = True      # 可关闭粒子特效
     reduce_motion: bool = False      # 减少动态效果（关插值/抖动/环境光）
+    show_hints: bool = True          # 危险预警与开局引导（纯渲染，不影响规则）
     # AI 与录像
     control_mode: str = "player"     # player / ai / demo（demo = AI + 搜索可视化）
     ai_difficulty: int = 0           # 寻路算法索引 AI_ALGORITHMS：BFS / A* / 哈密顿
@@ -310,6 +321,19 @@ MODE_INFO: Dict[GameMode, ModeInfo] = {
     GameMode.SURVIVAL: ModeInfo(
         "生存模式", "SURVIVAL", "持续加速、地图逐步缩小，考验生存能力", COLOR_NEON_CYAN
     ),
+}
+
+# 开局引导文案：按当前键位方案与玩法组合，纯展示，不参与任何规则判定。
+KEY_HINTS: Dict[int, str] = {
+    0: "方向键 / WASD 转向",
+    1: "WASD 转向",
+    2: "IJKL 转向",
+}
+MODE_HINTS: Dict[GameMode, str] = {
+    GameMode.CLASSIC: "吃发光果实得分 · ESC 暂停",
+    GameMode.CHALLENGE: "避开晶体障碍 · ESC 暂停",
+    GameMode.TIME_ATTACK: "黄金果实奖励时间 · ESC 暂停",
+    GameMode.SURVIVAL: "危险区会逐步收缩 · ESC 暂停",
 }
 
 
@@ -633,7 +657,9 @@ class SnakeGame:
 
     def resume(self) -> None:
         if self.state is GameState.PAUSED:
-            self.state = GameState.PLAYING
+            # 经 READY 短暂缓冲再开动，给玩家重新就位的时间，避免松手瞬间撞死
+            self.ready_remaining = min(1.2, self.config.ready_seconds)
+            self.state = GameState.READY
 
     def restart(self) -> None:
         """保留当前模式与难度重开一局。"""
@@ -682,8 +708,10 @@ class SnakeGame:
         self.step_count = 0       # 录像按逻辑步编号，而非渲染帧
         self.elapsed = 0.0
         self.food_eaten = 0
-        self.combo = 0             # 连续吃食物数（吃食物+1，未吃则清零）
+        self.combo = 0             # 连击数（窗口内吃食物+1，超时清零）
         self.max_combo = 0         # 本局最高连击
+        self.combo_steps = 0       # 距上次吃到食物已走过的逻辑步数
+        self.last_gain = 0         # 最近一次吃食物的实际得分（含连击倍率）
         self.shield_blocks = 0     # 本局护盾抵挡次数（成就判定用）
         self.invulnerable_steps = 0  # 护盾抵挡后的短暂保护步数
         self.death_reason = ""
@@ -815,16 +843,29 @@ class SnakeGame:
 
     @property
     def move_fps(self) -> float:
-        """每秒移动格数：分数递增 + 生存模式收缩加成 - 道具修正。"""
-        base = min(
-            self._initial_speed + self.config.speed_bonus
-            + self.score // self._speed_up_every,
-            self._max_speed,
-        )
+        """每秒移动格数：分数平滑渐近逼近难度上限 + 生存收缩 - 道具修正。
+
+        旧实现为 score // speed_up_every 的线性阶梯并封顶，标准档吃 6 块食物
+        （60 分）即达上限，此后速度永久不变，成长感消失。改为渐近曲线
+        start + (ceiling - start) * (1 - exp(-score / K))；K 由难度档的
+        speed_up_every 推导，越硬核逼近上限越快，三档差异保留且不再早封顶。
+        """
+        start = self._initial_speed + self.config.speed_bonus
+        ceiling = max(self._max_speed, start)
+        scale = max(1.0, self._speed_up_every * 30.0)
+        progress = 1.0 - math.exp(-self.score / scale)
+        base = start + (ceiling - start) * progress
         speed = base * self.effects.speed_multiplier()
         if self.mode is GameMode.SURVIVAL:
             speed += self.danger_margin * 0.35
         return round(max(2.0, min(speed, self._max_speed * 1.6)), 2)
+
+    def combo_multiplier(self) -> float:
+        """当前连击倍率：1.0 起，每多一连 +0.25，2.0 封顶。"""
+        return min(
+            COMBO_MULTIPLIER_CAP,
+            1.0 + max(0, self.combo - 1) * COMBO_MULTIPLIER_STEP,
+        )
 
     @property
     def move_interval(self) -> float:
@@ -882,7 +923,9 @@ class SnakeGame:
         if not result.ate_food or self.food is None:
             return result
         kind = self.food.kind
-        self.score += self.food.score
+        gain = int(self.food.score * self.combo_multiplier())
+        self.score += gain
+        self.last_gain = gain
         self.food_eaten += 1
         result = replace(result, food_kind=kind)
         if kind is FoodKind.GOLDEN and self.time_left is not None:
@@ -913,12 +956,17 @@ class SnakeGame:
             self._release_cell(tail)
         self._free_cells.discard(new_head)
         self._sync_danger_cells()
-        # 连击按最终落点判定：护盾改向后食物可能换了一格
+        # 连击按最终落点判定：护盾改向后食物可能换了一格。
+        # 允许在 COMBO_WINDOW_STEPS 步内绕路再吃下一块，超时才断连击。
         if will_grow:
             self.combo += 1
             self.max_combo = max(self.max_combo, self.combo)
+            self.combo_steps = 0
         else:
-            self.combo = 0
+            self.combo_steps += 1
+            if self.combo_steps > COMBO_WINDOW_STEPS:
+                self.combo = 0
+                self.combo_steps = 0
         result = replace(result, ate_food=will_grow)
         result = self._apply_food(result)
         if self.powerup is not None and new_head == self.powerup.cell:
@@ -1917,6 +1965,7 @@ class SettingsStore:
         "resolution_index": 1,
         "show_particles": True,
         "reduce_motion": False,
+        "show_hints": True,
         "skin": "neon",
         "player_name": "PLAYER",
         "control_mode": "player",
@@ -2007,6 +2056,7 @@ class SettingsStore:
         config.resolution_index = int(self.data["resolution_index"])
         config.show_particles = bool(self.data["show_particles"])
         config.reduce_motion = bool(self.data["reduce_motion"])
+        config.show_hints = bool(self.data["show_hints"])
         config.skin = str(self.data["skin"])
         config.cell_size = config.cell_size_for_resolution
         config.control_mode = str(self.data["control_mode"])
@@ -2386,6 +2436,21 @@ def load_font(size: int):
 _GLOW_CACHE: Dict[Tuple[int, str, Tuple[int, int, int]], object] = {}
 
 
+def _mix(a: Color, b: Color, t: float) -> Color:
+    """两色线性插值；t 钳制在 0..1，用于蛇身渐变与发光过渡。"""
+    t = max(0.0, min(1.0, t))
+    return (
+        int(a[0] + (b[0] - a[0]) * t),
+        int(a[1] + (b[1] - a[1]) * t),
+        int(a[2] + (b[2] - a[2]) * t),
+    )
+
+
+def _shade(color: Color, factor: float) -> Color:
+    """按系数调亮/调暗，结果钳制在 0..255。"""
+    return tuple(max(0, min(255, int(channel * factor))) for channel in color)
+
+
 def glow_text(font, text: str, color, glow_color, strength: int = 4):
     """生成静态霓虹发光文字；带缓存，不在每帧重新合成。"""
     key = (id(font), text, tuple(glow_color))
@@ -2413,7 +2478,13 @@ def draw_neon_button(surface, rect, label: str, font, color, selected: bool,
                      subtitle: str = "") -> None:
     """统一的霓虹按钮：选中项左侧亮条 + 更亮的边框，不靠闪烁吸引注意。"""
     x, y, width, height = rect
-    fill = (24, 32, 52) if selected else (16, 21, 35)
+    base = (16, 21, 35)
+    fill = _mix(base, color, 0.12) if selected else base
+    if selected:
+        # 外层淡描边做「辉光」轮廓，选中态不靠闪烁也能一眼识别
+        pygame.draw.rect(surface, _shade(color, 0.35),
+                         (x - 2, y - 2, width + 4, height + 4),
+                         width=1, border_radius=12)
     pygame.draw.rect(surface, fill, rect, border_radius=10)
     pygame.draw.rect(
         surface, color if selected else COLOR_BOARD_EDGE,
@@ -2421,6 +2492,7 @@ def draw_neon_button(surface, rect, label: str, font, color, selected: bool,
     )
     if selected:
         pygame.draw.rect(surface, color, (x, y + 8, 4, height - 16), border_radius=2)
+        pygame.draw.circle(surface, color, (x + width - 16, y + height // 2), 3)
     text = font.render(label, True, color if selected else COLOR_TEXT)
     if subtitle:
         # 主标题与英文副标题分列上下，固定位置避免重叠
@@ -2428,7 +2500,8 @@ def draw_neon_button(surface, rect, label: str, font, color, selected: bool,
         sub = load_font(12).render(subtitle, True, COLOR_TEXT_DIM)
         surface.blit(sub, (x + 18, y + height - 18))
     else:
-        surface.blit(text, (x + (width - text.get_width()) // 2,
+        offset = 6 if selected else 0   # 给右侧指示点留出视觉平衡
+        surface.blit(text, (x + (width - text.get_width()) // 2 - offset,
                             y + (height - text.get_height()) // 2))
 
 
@@ -2520,6 +2593,8 @@ class Renderer:
     SHAKE_TIME = 0.22
 
     TOAST_TIME = 2.6
+    TUTORIAL_STEPS = 48      # 开局引导最多显示的逻辑步数（或吃到第一颗食物即止）
+    THREAT_LOOKAHEAD = 3     # 沿当前方向向前探测的格数
 
     def __init__(self, config: Config, screen) -> None:
         self.config = config
@@ -2541,6 +2616,9 @@ class Renderer:
         self._frame = pygame.Surface(config.screen_size)
         self._danger_overlay = self._build_danger_overlay()
         self._search_overlay = self._build_search_overlay()
+        self._threat_overlay = self._build_threat_overlay()
+        self._tutorial_panel = self._build_tutorial_panel()
+        self._tutorial_cache: Dict[Tuple[int, GameMode], object] = {}
         self._particle_cache: Dict[Color, object] = {}
         self._ring_cache: Dict[Tuple[Color, int], object] = {}
         self._text = self._build_text()
@@ -2573,17 +2651,26 @@ class Renderer:
         width, height = cfg.screen_size
         surface = pygame.Surface(cfg.screen_size)
         surface.fill(COLOR_WINDOW)
+        # 垂直明度渐变：中部略亮、上下收暗，避免纯色平板
+        for y in range(height):
+            t = abs(y - height * 0.45) / max(1.0, height * 0.55)
+            lift = max(0, int(10 * (1.0 - t)))
+            pygame.draw.line(surface, (9 + lift, 11 + lift, 19 + lift // 2),
+                             (0, y), (width, y))
         # 预渲染静态星点：动态光晕每帧移动，星点保持不动，形成层次
         rng = random.Random(2048)
-        for _ in range(46):
+        for _ in range(70):
             px = rng.randrange(width)
             py = rng.randrange(cfg.hud_height, cfg.footer_y)
-            brightness = rng.randrange(26, 62)
-            pygame.draw.circle(surface, (brightness, brightness + 8, brightness + 20),
-                               (px, py), 1)
+            brightness = rng.randrange(24, 70)
+            pygame.draw.circle(surface, (brightness, brightness + 10, brightness + 24),
+                               (px, py), 1 if rng.random() < 0.85 else 2)
+        # 顶栏 / 底栏：底色 + 分隔线 + 一段霓虹高光
         pygame.draw.rect(surface, COLOR_PANEL, (0, 0, width, cfg.hud_height))
         pygame.draw.line(surface, COLOR_BOARD_EDGE, (0, cfg.hud_height),
                          (width, cfg.hud_height))
+        pygame.draw.line(surface, _shade(COLOR_ACCENT, 0.28),
+                         (0, cfg.hud_height - 2), (width // 5, cfg.hud_height - 2), 1)
         pygame.draw.rect(surface, COLOR_PANEL,
                          (0, cfg.footer_y, width, cfg.footer_height))
         pygame.draw.line(surface, COLOR_BOARD_EDGE, (0, cfg.footer_y),
@@ -2591,13 +2678,41 @@ class Renderer:
         bx, by = cfg.board_origin
         bw, bh = cfg.board_size
         frame = (bx - 1, by - 1, bw + 2, bh + 2)
+        # 棋盘外发光：三层递减 alpha 的描边，营造霓虹灯管质感
+        for layer, alpha in ((4, 12), (3, 20), (2, 34)):
+            halo = pygame.Surface((bw + layer * 2 + 2, bh + layer * 2 + 2),
+                                  pygame.SRCALPHA)
+            pygame.draw.rect(halo, (*COLOR_ACCENT, alpha),
+                             (0, 0, halo.get_width(), halo.get_height()),
+                             width=2, border_radius=8)
+            surface.blit(halo, (bx - layer, by - layer))
         pygame.draw.rect(surface, self.skin.board, frame, border_radius=6)
+        # 棋盘内暗角：越靠边越暗，把视线收拢到中央
+        vignette = pygame.Surface((bw, bh), pygame.SRCALPHA)
+        for y in range(0, bh, 2):
+            edge = abs(y - bh / 2) / max(1.0, bh / 2)
+            pygame.draw.line(vignette, (0, 0, 0, int(18 * edge)),
+                             (0, y), (bw, y))
+        surface.blit(vignette, (bx, by))
         pygame.draw.rect(surface, COLOR_BOARD_EDGE, frame, width=1, border_radius=6)
         if cfg.show_grid:
             for x in range(bx + cfg.cell_size, bx + bw, cfg.cell_size):
                 pygame.draw.line(surface, self.skin.grid, (x, by), (x, by + bh))
             for y in range(by + cfg.cell_size, by + bh, cfg.cell_size):
                 pygame.draw.line(surface, self.skin.grid, (bx, y), (bx + bw, y))
+            # 网格交叉点微光，增强赛博棋盘质感又不干扰视线
+            dot = _mix(self.skin.grid, COLOR_BOARD_EDGE, 0.55)
+            for x in range(bx + cfg.cell_size, bx + bw, cfg.cell_size):
+                for y in range(by + cfg.cell_size, by + bh, cfg.cell_size):
+                    surface.set_at((x, y), dot)
+        # 四角 L 形装饰角标
+        accent = _shade(COLOR_ACCENT, 0.65)
+        for cx, cy, sx, sy in (
+            (bx - 5, by - 5, 1, 1), (bx + bw + 5, by - 5, -1, 1),
+            (bx - 5, by + bh + 5, 1, -1), (bx + bw + 5, by + bh + 5, -1, -1),
+        ):
+            pygame.draw.line(surface, accent, (cx, cy), (cx + sx * 12, cy), 2)
+            pygame.draw.line(surface, accent, (cx, cy), (cx, cy + sy * 12), 2)
         return surface
 
     def _build_ambient(self):
@@ -2615,14 +2730,51 @@ class Renderer:
     def _build_danger_overlay(self):
         size = self.config.cell_size
         overlay = pygame.Surface((size - 2, size - 2), pygame.SRCALPHA)
-        overlay.fill((*COLOR_DANGER, 46))
+        overlay.fill((*COLOR_DANGER, 30))
+        # 斜向警示条纹：用形状编码危险，而非依赖闪烁
+        stripe = (*COLOR_DANGER, 76)
+        step = max(7, size // 3)
+        for offset in range(-size, size, step):
+            pygame.draw.line(overlay, stripe, (offset, 0), (offset + size, size), 2)
         return overlay
 
     def _build_search_overlay(self):
         size = self.config.cell_size
         overlay = pygame.Surface((size - 2, size - 2), pygame.SRCALPHA)
-        overlay.fill((*COLOR_NEON_CYAN, 34))
+        overlay.fill((*COLOR_NEON_CYAN, 28))
+        pygame.draw.rect(overlay, (*COLOR_NEON_CYAN, 90),
+                         (0, 0, size - 2, size - 2), width=1)
         return overlay
+
+    def _build_threat_overlay(self):
+        """前方致命格的警示贴片：亮红描边 + 角标，与危险区斜纹区分。"""
+        size = self.config.cell_size
+        overlay = pygame.Surface((size - 2, size - 2), pygame.SRCALPHA)
+        overlay.fill((*COLOR_LOSE, 34))
+        pygame.draw.rect(overlay, (*COLOR_LOSE, 220),
+                         (0, 0, size - 2, size - 2), width=2, border_radius=3)
+        corner = max(4, size // 5)
+        for cx, cy, sx, sy in (
+            (1, 1, 1, 1), (size - 3, 1, -1, 1),
+            (1, size - 3, 1, -1), (size - 3, size - 3, -1, -1),
+        ):
+            pygame.draw.line(overlay, (*COLOR_TEXT, 210),
+                             (cx, cy), (cx + sx * corner, cy), 2)
+            pygame.draw.line(overlay, (*COLOR_TEXT, 210),
+                             (cx, cy), (cx, cy + sy * corner), 2)
+        return overlay
+
+    def _build_tutorial_panel(self):
+        """开局引导条的半透明底板，随分辨率/格子尺寸缓存。"""
+        width = min(self.config.board_size[0] - 24, 560)
+        panel = pygame.Surface((max(120, width), 30), pygame.SRCALPHA)
+        panel.fill((*COLOR_PANEL, 214))
+        pygame.draw.rect(panel, (*COLOR_ACCENT, 120),
+                         (0, 0, panel.get_width(), panel.get_height()),
+                         width=1, border_radius=6)
+        pygame.draw.rect(panel, (*COLOR_ACCENT, 170), (7, 12, 3, 6),
+                         border_radius=1)
+        return panel
 
     def _build_glow(self, color):
         size = self.config.cell_size * 3
@@ -2640,10 +2792,14 @@ class Renderer:
             "best": self.font_label.render("最高", True, COLOR_TEXT_DIM),
             "speed": self.font_label.render("速度", True, COLOR_TEXT_DIM),
             "time": self.font_label.render("剩余时间", True, COLOR_TEXT_DIM),
-            "hint": self.font_tip.render(
-                "方向键 / WASD 转向   ·   F1 切换 AI   ·   ESC 暂停   ·   M 静音",
-                True, COLOR_TEXT_DIM
-            ),
+            # 底栏提示随键位方案变化，避免「仅 WASD / IJKL」下仍显示方向键
+            "hints": {
+                scheme: self.font_tip.render(
+                    f"{hint}   ·   F1 切换 AI   ·   ESC 暂停   ·   M 静音",
+                    True, COLOR_TEXT_DIM,
+                )
+                for scheme, hint in KEY_HINTS.items()
+            },
             "sound_on": self.font_tip.render("音效 开 [M]", True, COLOR_ACCENT),
             "sound_off": self.font_tip.render("音效 关 [M]", True, COLOR_TEXT_DIM),
         }
@@ -2768,6 +2924,9 @@ class Renderer:
         self._ambient = self._build_ambient()
         self._danger_overlay = self._build_danger_overlay()
         self._search_overlay = self._build_search_overlay()
+        self._threat_overlay = self._build_threat_overlay()
+        self._tutorial_panel = self._build_tutorial_panel()
+        self._tutorial_cache.clear()
 
     def set_screen(self, screen) -> None:
         """分辨率切换后替换显示面，并重建所有与尺寸相关的缓存。"""
@@ -2788,11 +2947,22 @@ class Renderer:
     def _draw_obstacles(self, game: SnakeGame) -> None:
         ox, oy = self.config.board_origin
         size = self.config.cell_size
+        inset = 2
         for x, y in game.obstacles:
-            rect = (ox + x * size + 2, oy + y * size + 2, size - 5, size - 5)
-            pygame.draw.rect(self.screen, COLOR_OBSTACLE, rect, border_radius=3)
-            pygame.draw.rect(self.screen, COLOR_OBSTACLE_EDGE, rect, width=1,
+            left = ox + x * size + inset
+            top = oy + y * size + inset
+            side = size - inset * 2 - 1
+            rect = (left, top, side, side)
+            pygame.draw.rect(self.screen, COLOR_OBSTACLE, rect, border_radius=4)
+            # 顶部受光面 + 斜切高光，让墙块像有体积的晶体而非纯色方块
+            pygame.draw.rect(self.screen, _shade(COLOR_OBSTACLE, 1.35),
+                             (left + 2, top + 2, side - 4, max(3, side // 4)),
                              border_radius=3)
+            pygame.draw.line(self.screen, _shade(COLOR_OBSTACLE_EDGE, 1.15),
+                             (left + 3, top + side - 5),
+                             (left + side - 4, top + 3), 2)
+            pygame.draw.rect(self.screen, COLOR_OBSTACLE_EDGE, rect, width=1,
+                             border_radius=4)
 
     def _draw_danger(self, game: SnakeGame) -> None:
         """生存模式：外圈危险区用半透明红格标识，形状编码危险而非闪烁。"""
@@ -2814,6 +2984,142 @@ class Renderer:
             self.config.board_size[1] - margin * size * 2,
         )
         pygame.draw.rect(self.screen, COLOR_DANGER, edge, width=2, border_radius=3)
+        inner = (edge[0] + 3, edge[1] + 3, edge[2] - 6, edge[3] - 6)
+        if inner[2] > 0 and inner[3] > 0:
+            pygame.draw.rect(self.screen, _shade(COLOR_DANGER, 0.6), inner,
+                             width=1, border_radius=3)
+
+    # ---- 危险预警与开局引导（纯渲染层，不读写规则状态） ----
+
+    def _pulse_level(self, fast: float = 8.0) -> float:
+        """预警脉冲强度 0.72~1.0；减少动态效果时恒定，不闪烁。"""
+        if self.config.reduce_motion:
+            return 1.0
+        return 0.72 + 0.28 * (0.5 + 0.5 * math.sin(self._phase * fast))
+
+    def _threat_cell(self, game: SnakeGame) -> Optional[Tuple[Cell, int]]:
+        """沿当前方向找最近的致命格及其距离（只读探测）。
+
+        用 snake.occupied 做保守估计：尾格本步可能释放，宁可提前一格预警，
+        也不能调用规则层方法或改变任何状态——本方法只服务渲染。
+        """
+        direction = game.snake.direction
+        head = game.snake.head
+        for dist in range(1, self.THREAT_LOOKAHEAD + 1):
+            cell = (head[0] + direction.dx * dist,
+                    head[1] + direction.dy * dist)
+            if (game._out_of_bounds(cell) or cell in game.obstacles
+                    or game._in_danger(cell) or cell in game.snake.occupied):
+                return cell, dist
+        return None
+
+    def _draw_threat(self, game: SnakeGame) -> None:
+        """前方 1–2 步内即将撞上的格子/边界高亮，让死亡不再突然。"""
+        if not self.config.show_hints or game.state is not GameState.PLAYING:
+            return
+        found = self._threat_cell(game)
+        if found is None or found[1] > 2:
+            return
+        cell, dist = found
+        cfg = self.config
+        ox, oy = cfg.board_origin
+        size = cfg.cell_size
+        level = (self._pulse_level(9.0) if dist == 1
+                 else self._pulse_level(6.0) * 0.72)
+        if game._out_of_bounds(cell):
+            # 越界格没有可贴的棋盘格，改为在对应边缘画一段警示条
+            bw, bh = cfg.board_size
+            cx = max(0, min(cfg.grid_width - 1, cell[0]))
+            cy = max(0, min(cfg.grid_height - 1, cell[1]))
+            if cell[0] < 0 or cell[0] >= cfg.grid_width:
+                rect = (ox + 2 if cell[0] < 0 else ox + bw - 5,
+                        oy + cy * size + 3, 3, size - 6)
+            else:
+                rect = (ox + cx * size + 3,
+                        oy + 2 if cell[1] < 0 else oy + bh - 5,
+                        size - 6, 3)
+            pygame.draw.rect(self.screen, _shade(COLOR_LOSE, level), rect,
+                             border_radius=2)
+        else:
+            self._threat_overlay.set_alpha(int(255 * level))
+            self.screen.blit(self._threat_overlay,
+                             (ox + cell[0] * size + 1, oy + cell[1] * size + 1))
+
+    def _draw_shrink_warning(self, game: SnakeGame) -> None:
+        """生存模式：预告下一次收缩后危险区将推进到的内边界（金色虚线）。"""
+        if (not self.config.show_hints or game.mode is not GameMode.SURVIVAL
+                or game.state not in (GameState.PLAYING, GameState.READY)):
+            return
+        cfg = self.config
+        max_margin = min(cfg.grid_width, cfg.grid_height) // 2 - 3
+        next_margin = game.danger_margin + 1
+        if next_margin > max_margin:
+            return
+        ox, oy = cfg.board_origin
+        bw, bh = cfg.board_size
+        size = cfg.cell_size
+        x, y = ox + next_margin * size, oy + next_margin * size
+        w, h = bw - next_margin * size * 2, bh - next_margin * size * 2
+        if w <= 0 or h <= 0:
+            return
+        every = max(1, cfg.survival_shrink_every)
+        imminent = game.food_eaten % every == every - 1
+        level = self._pulse_level(5.0)
+        color = (_shade(COLOR_GOLD, 0.55 + 0.45 * level) if imminent
+                 else _mix(COLOR_GOLD, COLOR_PANEL_LIGHT, 0.6))
+        dash, gap = max(4, size // 3), max(3, size // 4)
+        for a, b, horizontal in ((x, y, True), (x, y + h, True),
+                                 (x, y, False), (x + w, y, False)):
+            length = w if horizontal else h
+            pos = 0
+            while pos < length:
+                end = min(length, pos + dash)
+                if horizontal:
+                    pygame.draw.line(self.screen, color,
+                                     (a + pos, b), (a + end, b), 2)
+                else:
+                    pygame.draw.line(self.screen, color,
+                                     (a, b + pos), (a, b + end), 2)
+                pos += dash + gap
+        if imminent:
+            label = load_font(12).render("即将收缩", True, color)
+            self.screen.blit(label, (x + (w - label.get_width()) // 2, y - 16))
+
+    def _tutorial_text(self, scheme: int, mode: GameMode):
+        key = (scheme, mode)
+        cached = self._tutorial_cache.get(key)
+        if cached is None:
+            text = f"{KEY_HINTS.get(scheme, KEY_HINTS[0])}   ·   " \
+                   f"{MODE_HINTS.get(mode, '')}"
+            cached = load_font(14).render(text, True, COLOR_TEXT)
+            self._tutorial_cache[key] = cached
+        return cached
+
+    def _draw_tutorial(self, game: SnakeGame) -> None:
+        """开局引导：按当前键位方案与玩法给一句话，吃到食物或若干步后自动消失。"""
+        cfg = self.config
+        if (not cfg.show_hints or game.state is not GameState.PLAYING
+                or cfg.control_mode != "player" or game.score > 0
+                or game.step_count > self.TUTORIAL_STEPS):
+            return
+        panel = self._tutorial_panel
+        text = self._tutorial_text(cfg.key_scheme, game.mode)
+        if text.get_width() + 20 > panel.get_width():
+            # 紧凑分辨率下把文案缩到面板内，保证不溢出棋盘
+            scale = (panel.get_width() - 20) / text.get_width()
+            text = pygame.transform.smoothscale(
+                text, (max(1, int(text.get_width() * scale)),
+                       max(1, int(text.get_height() * scale))))
+        bx, by = cfg.board_origin
+        bw, bh = cfg.board_size
+        x = bx + (bw - panel.get_width()) // 2
+        y = by + bh - panel.get_height() - 10
+        self.screen.blit(panel, (x, y))
+        self.screen.blit(
+            text,
+            (x + (panel.get_width() - text.get_width()) // 2,
+             y + (panel.get_height() - text.get_height()) // 2),
+        )
 
     def _draw_food(self, game: SnakeGame) -> None:
         food = game.food
@@ -2824,23 +3130,56 @@ class Renderer:
         glow = self._glow_gold if golden else self._glow_food
         half = glow.get_width() // 2
         if self.config.show_glow:
-            # 黄金食物临近过期时轻微收缩，用形状提示剩余时间
-            scale = max(0.55, min(1.0, (food.ttl or 1.0) / 2.0)) if golden else 1.0
-            if scale < 1.0:
+            # 黄金食物临近过期时收缩 + 呼吸，用形状提示剩余时间
+            scale = 1.0
+            if golden:
+                remain = max(0.0, min(1.0, (food.ttl or 1.0) / 2.0))
+                scale = (0.65 + 0.35 * remain) * (0.94 + 0.06 * math.sin(self._phase * 6))
+            if scale < 0.999:
                 glow = pygame.transform.smoothscale(
-                    glow, (int(glow.get_width() * scale), int(glow.get_height() * scale))
+                    glow, (max(1, int(glow.get_width() * scale)),
+                           max(1, int(glow.get_height() * scale)))
                 )
                 half = glow.get_width() // 2
             self.screen.blit(glow, (cx - half, cy - half))
-        radius = self.config.cell_size // 2 - 4
+        radius = max(3, self.config.cell_size // 2 - 4)
         color = COLOR_GOLD if golden else self.skin.food
         highlight = COLOR_GOLD_HILIGHT if golden else self.skin.food_hi
-        pygame.draw.circle(self.screen, color, (cx, cy), radius)
-        pygame.draw.circle(self.screen, highlight,
-                           (cx - radius // 3, cy - radius // 3), max(2, radius // 4))
+        # 底部柔光环，把拾取物从棋盘上「托」起来
+        pygame.draw.circle(self.screen, _shade(color, 0.5), (cx, cy),
+                           radius + 3, width=1)
         if golden:
-            pygame.draw.circle(self.screen, COLOR_GOLD_HILIGHT, (cx, cy),
-                               radius + 2, width=1)
+            # 四角星：缓慢旋转的金光，与普通果实形成明显区分
+            spin = self._phase * 1.5
+            points = []
+            for i in range(8):
+                angle = spin + i * math.pi / 4
+                r = radius + 4 if i % 2 == 0 else radius * 0.34
+                points.append((int(cx + math.cos(angle) * r),
+                               int(cy + math.sin(angle) * r)))
+            pygame.draw.polygon(self.screen, color, points)
+            pygame.draw.polygon(self.screen, COLOR_GOLD_HILIGHT, points, width=1)
+            core = max(2, radius // 2)
+            pygame.draw.circle(self.screen, highlight, (cx, cy), core)
+            pygame.draw.circle(self.screen, (255, 255, 240),
+                               (cx - 1, cy - 1), max(1, core // 3))
+        else:
+            # 能量果实：同心圆做径向渐变，中心亮、边缘沉
+            for r in range(radius, 0, -1):
+                pygame.draw.circle(self.screen,
+                                   _mix(highlight, color, r / radius), (cx, cy), r)
+            pygame.draw.circle(self.screen, _shade(color, 0.7), (cx, cy),
+                               radius, width=1)
+            pygame.draw.circle(self.screen, (255, 255, 255),
+                               (cx - radius // 3, cy - radius // 3),
+                               max(1, radius // 4))
+            # 叶片：一点生物感，避免所有拾取物都是「圆球」
+            leaf = _mix(self.skin.head, COLOR_ACCENT, 0.35)
+            pygame.draw.ellipse(
+                self.screen, leaf,
+                (cx + radius // 4, cy - radius - 1,
+                 max(3, radius // 2), max(2, radius // 3)),
+            )
 
     def _draw_powerup(self, game: SnakeGame) -> None:
         power = game.powerup
@@ -2848,22 +3187,51 @@ class Renderer:
             return
         cx, cy = self._cell_center(power.cell)
         size = self.config.cell_size
+        color = _powerup_color(power.kind)
+        # 深色圆角底座 + 同色描边，让道具一眼区别于食物
+        plate = (cx - size // 2 + 2, cy - size // 2 + 2, size - 4, size - 4)
+        pygame.draw.rect(self.screen, _shade(color, 0.24), plate, border_radius=7)
+        fade = max(0.35, min(1.0, (power.ttl or 1.0) / 3.0))
+        pygame.draw.rect(self.screen, _shade(color, 0.55 + 0.45 * fade),
+                         plate, width=1, border_radius=7)
+        if self.config.show_glow:
+            pulse = 0.5 + 0.5 * math.sin(self._phase * 4.0)
+            pygame.draw.circle(self.screen,
+                               _mix(color, COLOR_TEXT, 0.18 + 0.22 * pulse),
+                               (cx, cy), max(2, size // 2 - 3), width=1)
+        arm = max(4, size // 3)
         if power.kind is PowerUpKind.SLOW:
-            color = COLOR_ICE
-            points = [(cx, cy - size // 2 + 2), (cx + size // 3, cy),
-                      (cx, cy + size // 2 - 2), (cx - size // 3, cy)]
-            pygame.draw.polygon(self.screen, color, points)
-            pygame.draw.polygon(self.screen, (235, 248, 255), points, width=1)
+            # 雪花：六向主枝 + 分枝
+            for i in range(6):
+                angle = i * math.pi / 3
+                ex = int(cx + math.cos(angle) * arm)
+                ey = int(cy + math.sin(angle) * arm)
+                pygame.draw.line(self.screen, color, (cx, cy), (ex, ey), 2)
+                bx = int(cx + math.cos(angle) * arm * 0.62)
+                by = int(cy + math.sin(angle) * arm * 0.62)
+                for side in (-1, 1):
+                    a2 = angle + side * 0.75
+                    pygame.draw.line(
+                        self.screen, color, (bx, by),
+                        (int(bx + math.cos(a2) * arm * 0.3),
+                         int(by + math.sin(a2) * arm * 0.3)), 1,
+                    )
+            pygame.draw.circle(self.screen, (235, 248, 255), (cx, cy), 2)
         elif power.kind is PowerUpKind.SPEED:
-            color = COLOR_PURPLE
-            points = [(cx + 2, cy - size // 2 + 2), (cx - size // 3, cy + 1),
-                      (cx - 1, cy + 1), (cx - 2, cy + size // 2 - 2),
-                      (cx + size // 3, cy - 1), (cx + 1, cy - 1)]
+            points = [(cx + 2, cy - size // 2 + 3), (cx - arm, cy + 1),
+                      (cx - 1, cy + 1), (cx - 2, cy + size // 2 - 3),
+                      (cx + arm, cy - 1), (cx + 1, cy - 1)]
             pygame.draw.polygon(self.screen, color, points)
+            pygame.draw.polygon(self.screen, (240, 228, 255), points, width=1)
         else:
-            color = COLOR_ACCENT
-            pygame.draw.circle(self.screen, color, (cx, cy), size // 2 - 3, width=3)
-            pygame.draw.circle(self.screen, (235, 255, 248), (cx, cy), 2)
+            # 护盾：盾牌轮廓 + 中央竖脊
+            pts = [(cx, cy - arm), (cx + arm, cy - arm // 2),
+                   (cx + arm, cy + arm // 4), (cx, cy + arm),
+                   (cx - arm, cy + arm // 4), (cx - arm, cy - arm // 2)]
+            pygame.draw.polygon(self.screen, _shade(color, 0.42), pts)
+            pygame.draw.polygon(self.screen, color, pts, width=2)
+            pygame.draw.line(self.screen, (235, 255, 248),
+                             (cx, cy - arm // 2), (cx, cy + arm // 2), 1)
 
     def _draw_pulse(self) -> None:
         """拾取扩散环：按半径桶缓存 Surface，不再每帧新建临时表面。"""
@@ -2885,7 +3253,7 @@ class Renderer:
         self.screen.blit(ring, (cx - radius - 1, cy - radius - 1))
 
     def _draw_snake(self, game: SnakeGame) -> None:
-        """蛇身平滑插值：位置在两格之间缓动，并带极轻微的弹性起伏。"""
+        """蛇身平滑插值 + 渐变鳞节 + 连接段；头部带眼白/瞳孔与朝向高光。"""
         cfg = self.config
         cell, (ox, oy) = cfg.cell_size, cfg.board_origin
         skin = self.skin
@@ -2905,55 +3273,107 @@ class Renderer:
                 ))
         else:
             positions = [(float(x), float(y)) for x, y in game.snake.body]
+        count = len(positions)
+        if count == 0:
+            return
+
+        def body_color(index: int) -> Color:
+            if index == 0:
+                return skin.head
+            return _mix(skin.body, skin.body_alt, index / max(1, count - 1))
+
+        # 连接段先画在鳞节下层，填补圆角之间的缝隙，让蛇身看起来连续
+        for index in range(count - 1):
+            ax, ay = positions[index]
+            bx, by = positions[index + 1]
+            if abs(ax - bx) + abs(ay - by) > 1.6:
+                continue
+            cx = ox + (ax + bx) / 2 * cell + cell / 2
+            cy = oy + (ay + by) / 2 * cell + cell / 2
+            w = abs(ax - bx) * cell + cell * 0.56
+            h = abs(ay - by) * cell + cell * 0.56
+            pygame.draw.rect(
+                self.screen, _mix(body_color(index), body_color(index + 1), 0.5),
+                (cx - w / 2, cy - h / 2, w, h),
+                border_radius=max(2, int(cell * 0.22)),
+            )
 
         for index, (gx, gy) in enumerate(positions):
-            color = skin.head if index == 0 else (
-                skin.body if index % 2 else skin.body_alt
-            )
+            color = body_color(index)
             wobble = 0.0
             if interpolate and t < 1.0:
                 wobble = math.sin(self._phase * 7.0 - index * 0.55) * 0.8 * (1.0 - t)
-            left = ox + gx * cell - wobble / 2
-            top = oy + gy * cell - wobble / 2
-            size = cell - 1 + wobble
+            shrink = 0.82 if index == count - 1 and count > 2 else 1.0
+            head_boost = 1 if index == 0 else 0   # 蛇头略大，方向感更清晰
+            size = (cell - 2 + head_boost + wobble) * shrink
+            left = ox + gx * cell + (cell - size) / 2
+            top = oy + gy * cell + (cell - size) / 2
+            radius = max(3, int(cell * 0.26))
+            pygame.draw.rect(self.screen, color, (left, top, size, size),
+                             border_radius=radius)
+            # 上缘高光 + 暗描边，做出「鳞节」的体积感
+            inner = max(2, int(cell * 0.14))
             pygame.draw.rect(
-                self.screen, color, (left, top, size, size),
-                border_radius=5 if index == 0 else 4,
+                self.screen, _shade(color, 1.35),
+                (left + inner, top + inner, max(1, size - inner * 2),
+                 max(2, size * 0.24)), border_radius=max(1, radius // 2),
             )
+            pygame.draw.rect(self.screen, _shade(color, 0.6),
+                             (left, top, size, size), width=1, border_radius=radius)
             if index == 0 and self._turn_pulse > 0.0:
                 # 转向瞬间描一圈亮边；用描边而非闪烁面板，避免刺眼
                 inset = 2 - int(2 * self._turn_pulse)
                 pygame.draw.rect(
                     self.screen, skin.head,
                     (left + inset, top + inset, size - inset * 2,
-                     size - inset * 2),
-                    width=1, border_radius=5,
+                     size - inset * 2), width=1, border_radius=radius,
                 )
 
+        # 头部：沿朝向的前缘高光 + 眼白/瞳孔，方向感更明确
         hx, hy = positions[0]
         direction = game.snake.direction
-        cx = ox + hx * cell + cell // 2
-        cy = oy + hy * cell + cell // 2
+        cx = int(ox + hx * cell + cell / 2)
+        cy = int(oy + hy * cell + cell / 2)
         px, py = -direction.dy, direction.dx
-        eye_shift = 3 + int(2 * self._turn_pulse)
+        eye_shift = max(3, cell // 6)
+        spacing = max(3, cell // 5)
+        nose = cell // 2 - 3
+        pygame.draw.line(
+            self.screen, _shade(skin.head, 1.12),
+            (cx + direction.dx * nose - px * 3, cy + direction.dy * nose - py * 3),
+            (cx + direction.dx * nose + px * 3, cy + direction.dy * nose + py * 3), 2,
+        )
         for side in (-1, 1):
-            pygame.draw.circle(
-                self.screen, COLOR_EYE,
-                (int(cx + direction.dx * eye_shift + px * side * 4),
-                 int(cy + direction.dy * eye_shift + py * side * 4)), 2,
-            )
+            ex = int(cx + direction.dx * eye_shift + px * side * spacing)
+            ey = int(cy + direction.dy * eye_shift + py * side * spacing)
+            pygame.draw.circle(self.screen, (245, 255, 252), (ex, ey),
+                               max(2, cell // 10))
+            pygame.draw.circle(self.screen, COLOR_EYE,
+                               (ex + direction.dx, ey + direction.dy),
+                               max(1, cell // 18))
 
     def _draw_hud(self, game: SnakeGame) -> None:
+        """顶栏：按屏幕宽度比例分配各区块，紧凑分辨率下也不会互相压盖。"""
         cfg = self.config
-        width = cfg.screen_width
-        self.screen.blit(self._text["brand"], (cfg.padding - 4, 8))
+        width, pad = cfg.screen_width, cfg.padding
+        brand_w = 152
+        self.screen.blit(self._text["brand"], (pad - 4, 8))
         info = MODE_INFO[game.mode]
         mode_text = self.font_label.render(info.label, True, info.color)
-        self.screen.blit(mode_text, (cfg.padding + 2, 42))
-        pygame.draw.line(self.screen, COLOR_BOARD_EDGE, (168, 12),
-                         (168, cfg.hud_height - 12))
+        self.screen.blit(mode_text, (pad + 2, 42))
+        divider = pad + brand_w
+        pygame.draw.line(self.screen, COLOR_BOARD_EDGE, (divider, 12),
+                         (divider, cfg.hud_height - 12))
 
-        x = 184
+        usable = max(240, width - pad * 2 - brand_w)
+        x = divider + 16
+        x_best = x + int(usable * 0.22)
+        x_speed = x_best + int(usable * 0.20)
+        score_y = 34
+        # 分数区淡色胶囊，强调本局核心数值
+        pygame.draw.rect(self.screen, (20, 28, 44),
+                         (x - 8, score_y - 2, x_best - x - 10,
+                          cfg.hud_height - score_y - 4), border_radius=8)
         self.screen.blit(self._text["score"], (x, 8))
         if self._score_value != game.score:
             self._score_value = game.score
@@ -2967,20 +3387,19 @@ class Renderer:
                 score_surf, (int(score_surf.get_width() * scale),
                              int(score_surf.get_height() * scale))
             )
-            self.screen.blit(grown, (x, 40 + score_surf.get_height() - grown.get_height()))
+            self.screen.blit(grown, (x, score_y + score_surf.get_height()
+                                     - grown.get_height()))
         else:
-            self.screen.blit(score_surf, (x, 40))
+            self.screen.blit(score_surf, (x, score_y))
 
-        x_best = 288
         self.screen.blit(self._text["best"], (x_best, 8))
         best = max(game.high_score, game.score)
         self.screen.blit(
             self.font_ui.render(str(best), True, COLOR_TEXT_DIM), (x_best, 42)
         )
-        pygame.draw.line(self.screen, COLOR_BOARD_EDGE, (360, 12),
-                         (360, cfg.hud_height - 12))
+        pygame.draw.line(self.screen, COLOR_BOARD_EDGE, (x_speed - 12, 12),
+                         (x_speed - 12, cfg.hud_height - 12))
 
-        x_speed = 376
         self.screen.blit(self._text["speed"], (x_speed, 8))
         self.screen.blit(
             self.font_ui.render(f"{game.move_fps:.1f} 格/秒", True, COLOR_TEXT),
@@ -2997,48 +3416,65 @@ class Renderer:
         for i in range(cfg.speed_segments):
             color = COLOR_ACCENT_TRACK
             if i < lit:
-                color = self._flash_color if self._flash > 0 else COLOR_ACCENT
+                # 青绿 → 金：越快越「热」，无需读数字也能感知难度
+                color = _mix(COLOR_ACCENT, COLOR_GOLD,
+                             i / max(1, cfg.speed_segments - 1))
+                if self._flash > 0:
+                    color = _mix(color, self._flash_color, 0.5 * self._flash)
             pygame.draw.rect(self.screen, color,
                              (x_speed + i * 13, 44, 10, 8), border_radius=2)
+        speed_end = x_speed + cfg.speed_segments * 13
 
-        # 右侧：限时倒计时 / 状态效果
-        rx = width - cfg.padding
+        # 右侧：限时倒计时 / 状态效果，从右往左排并在速度条前收住
+        rx = width - pad
         if game.time_left is not None:
             label = self.font_label.render("剩余时间", True, COLOR_TEXT_DIM)
             rx -= label.get_width()
             self.screen.blit(label, (rx, 8))
+            urgency = game.time_left <= 10.0
+            value_color = COLOR_LOSE if urgency else COLOR_NEON_PINK
+            if urgency and not self.config.reduce_motion \
+                    and int(self._phase * 4) % 2 == 0:
+                value_color = COLOR_TEXT
             value = self.font_ui.render(f"{math.ceil(game.time_left)}s", True,
-                                        COLOR_NEON_PINK)
+                                        value_color)
             self.screen.blit(value, (rx + label.get_width() - value.get_width(), 34))
             rx -= 16
         effects = game.effects.active()
         if game.effects.shields:
             effects = [(PowerUpKind.SHIELD, float(game.effects.shields))] + effects
+        tags = {
+            PowerUpKind.SLOW: ("冰", COLOR_ICE),
+            PowerUpKind.SPEED: ("雷", COLOR_PURPLE),
+            PowerUpKind.SHIELD: ("盾", COLOR_ACCENT),
+        }
         for kind, amount in effects[:3]:
-            color = {
-                PowerUpKind.SLOW: COLOR_ICE,
-                PowerUpKind.SPEED: COLOR_PURPLE,
-                PowerUpKind.SHIELD: COLOR_ACCENT,
-            }[kind]
-            text = self.font_label.render(
-                f"{kind.name[:4]} {amount:.0f}s", True, color
-            )
-            rx -= text.get_width() + 6
-            self.screen.blit(text, (rx, 50))
+            tag, color = tags[kind]
+            text = self.font_label.render(f"{tag} {amount:.0f}s", True, color)
+            next_rx = rx - text.get_width() - 6
+            if next_rx < speed_end + 6:
+                break
+            self.screen.blit(text, (next_rx, 50))
+            rx = next_rx
 
-    def _draw_footer(self, ai_status: Optional["AiStatus"] = None) -> None:
+    def _draw_footer(self, ai_status: Optional["AiStatus"] = None,
+                     show_hint: bool = True) -> None:
         cfg = self.config
         y = cfg.footer_y + (cfg.footer_height - self.font_tip.get_height()) // 2
-        if ai_status is not None and cfg.control_mode in ("ai", "demo"):
-            label = (
-                f"AI {ai_status.algorithm} · {ai_status.status} · "
-                f"路径 {ai_status.path_length} · 探索 {ai_status.nodes_explored} · "
-                f"重规划 {ai_status.replans} · [F1] 玩家接管"
-            )
-            tip = load_font(13).render(label, True, COLOR_NEON_CYAN)
-            self.screen.blit(tip, (cfg.padding, y))
-        else:
-            self.screen.blit(self._text["hint"], (cfg.padding, y))
+        if show_hint:
+            if ai_status is not None and cfg.control_mode in ("ai", "demo"):
+                label = (
+                    f"AI {ai_status.algorithm} · {ai_status.status} · "
+                    f"路径 {ai_status.path_length} · 探索 {ai_status.nodes_explored} · "
+                    f"重规划 {ai_status.replans} · [F1] 玩家接管"
+                )
+                tip = load_font(13).render(label, True, COLOR_NEON_CYAN)
+                self.screen.blit(tip, (cfg.padding, y))
+            else:
+                self.screen.blit(
+                    self._text["hints"].get(cfg.key_scheme, self._text["hints"][0]),
+                    (cfg.padding, y),
+                )
         sound = self._text["sound_off"] if self._muted else self._text["sound_on"]
         self.screen.blit(sound,
                          (cfg.screen_width - cfg.padding - sound.get_width(), y))
@@ -3057,7 +3493,9 @@ class Renderer:
                                      (ox + x * size + 1, oy + y * size + 1))
         if len(ai_status.path) > 1:
             points = [self._cell_center(cell) for cell in ai_status.path]
-            pygame.draw.lines(self.screen, COLOR_NEON_CYAN, False, points, 2)
+            # 路径线压暗压细，只作辅助信息，不与蛇身争夺视觉焦点
+            pygame.draw.lines(self.screen, _shade(COLOR_NEON_CYAN, 0.55),
+                              False, points, 1)
         if game.food is not None:
             cx, cy = self._cell_center(game.food.cell)
             pygame.draw.circle(self.screen, COLOR_GOLD, (cx, cy),
@@ -3090,6 +3528,11 @@ class Renderer:
         half = self._ambient.get_width() // 2
         self._ambient.set_alpha(42)
         self.screen.blit(self._ambient, (cx - half, cy - half))
+        # 第二处更弱的光斑，让环境光有前后层次而不抢主体
+        cx2 = int(width * 0.74 + math.cos(self._phase * 0.21) * width * 0.10)
+        cy2 = int(height * 0.70 + math.sin(self._phase * 0.19) * height * 0.10)
+        self._ambient.set_alpha(20)
+        self.screen.blit(self._ambient, (cx2 - half, cy2 - half))
 
     def _draw_particles(self) -> None:
         if self.config.show_particles and not self.config.reduce_motion:
@@ -3104,6 +3547,8 @@ class Renderer:
                text.get_width() + 32, 34)
         pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, box, border_radius=8)
         pygame.draw.rect(self.screen, COLOR_GOLD, box, width=1, border_radius=8)
+        pygame.draw.rect(self.screen, COLOR_GOLD,
+                         (box[0] + 6, box[1] + 8, 3, box[3] - 16), border_radius=2)
         self.screen.blit(text, (box[0] + 16, box[1] + 7))
 
     def draw_game(self, game: SnakeGame,
@@ -3125,14 +3570,22 @@ class Renderer:
             self._draw_ambient()
             self._draw_obstacles(game)
             self._draw_danger(game)
+            self._draw_shrink_warning(game)
             self._draw_ai(ai_status, game)
             self._draw_food(game)
             self._draw_powerup(game)
             self._draw_pulse()
+            self._draw_threat(game)
             self._draw_snake(game)
             self._draw_particles()
             self._draw_hud(game)
-            self._draw_footer(ai_status)
+            self._draw_tutorial(game)
+            # 暂停/结算页由 UI 层独占底栏提示，避免两行文字叠在一起
+            self._draw_footer(
+                ai_status,
+                game.state not in (GameState.PAUSED, GameState.GAME_OVER,
+                                   GameState.WON),
+            )
             self._draw_replay_badge(replay_player)
             self._draw_toast()
         finally:
@@ -3146,18 +3599,29 @@ class Renderer:
         self.screen.blit(self._veil, (0, 0))
 
     def draw_ready(self, remaining: float) -> None:
-        """READY 倒计时：3 / 2 / 1 用青色发光，最后 0.4 秒显示 GO。"""
+        """READY 倒计时：发光数字 + 环形进度，最后 0.45 秒显示 GO。"""
         self.draw_veil(120)
         label = "GO!" if remaining <= 0.45 else str(max(1, math.ceil(remaining)))
         color = COLOR_ACCENT if label != "GO!" else COLOR_GOLD
         text = glow_text(self.font_title, label, color, color, 8)
         cx = self.config.screen_width // 2
         cy = self.config.screen_height // 2
-        self.screen.blit(
-            text, (cx - text.get_width() // 2, cy - text.get_height() // 2 - 30)
-        )
+        # 环形进度：从满到空，配合数字给出「还剩多久」的清晰反馈
+        radius = 48
+        center = (cx, cy - 6)
+        progress = max(0.0, min(1.0, remaining / max(0.1, self.config.ready_seconds)))
+        pygame.draw.circle(self.screen, COLOR_PANEL_LIGHT, center, radius)
+        pygame.draw.circle(self.screen, COLOR_BOARD_EDGE, center, radius, width=1)
+        if progress > 0.01:
+            pygame.draw.arc(
+                self.screen, color,
+                (cx - radius, center[1] - radius, radius * 2, radius * 2),
+                math.pi / 2, math.pi / 2 + math.tau * progress, 3,
+            )
+        self.screen.blit(text, (cx - text.get_width() // 2,
+                                center[1] - text.get_height() // 2))
         tip = self.font_tip.render("准备开始…", True, COLOR_TEXT_DIM)
-        self.screen.blit(tip, (cx - tip.get_width() // 2, cy + 30))
+        self.screen.blit(tip, (cx - tip.get_width() // 2, center[1] + radius + 22))
 
     @staticmethod
     def present() -> None:
@@ -3283,10 +3747,15 @@ class UI:
         for y in range(0, h, 36):
             pygame.draw.line(self.screen, (15, 19, 32), (0, y), (w, y))
         pygame.draw.rect(self.screen, accent, (0, 0, w, 4))
-        heading = glow_text(self.font_title(), title, COLOR_TEXT, accent, 4)
-        self.screen.blit(heading, ((w - heading.get_width()) // 2 - 4, 26))
+        pygame.draw.line(self.screen, _shade(accent, 0.32),
+                         (0, 6), (w // 4, 6), 1)
+        pygame.draw.line(self.screen, _shade(accent, 0.22),
+                         (w * 3 // 4, 6), (w, 6), 1)
+        # 标题与副标题分层排布，避免发光层压住副标题或首行按钮
+        heading = glow_text(load_font(32), title, COLOR_TEXT, accent, 3)
+        self.screen.blit(heading, ((w - heading.get_width()) // 2 - 3, 22))
         sub = load_font(14).render(subtitle, True, COLOR_TEXT_DIM)
-        self.screen.blit(sub, ((w - sub.get_width()) // 2, 74))
+        self.screen.blit(sub, ((w - sub.get_width()) // 2, 68))
 
     @staticmethod
     def font_title():
@@ -3385,19 +3854,26 @@ class UI:
         self.buttons = []
         self.renderer.draw_game(game)
         self.renderer.draw_veil(170)
-        self.screen.blit(
-            glow_text(self.font_title(), "PAUSED", COLOR_TEXT, COLOR_NEON_CYAN, 6),
-            ((self.config.screen_width - 210) // 2 - 4, 108),
-        )
+        cx = self.config.screen_width // 2
+        panel = (cx - 190, 96, 380, 300)
+        pygame.draw.rect(self.screen, COLOR_PANEL, panel, border_radius=14)
+        pygame.draw.rect(self.screen, COLOR_NEON_CYAN, panel, width=1,
+                         border_radius=14)
+        pygame.draw.line(self.screen, _shade(COLOR_NEON_CYAN, 0.5),
+                         (panel[0] + 24, panel[1] + 1),
+                         (panel[0] + panel[2] - 24, panel[1] + 1), 2)
+        title = glow_text(self.font_title(), "PAUSED", COLOR_TEXT,
+                          COLOR_NEON_CYAN, 6)
+        self.screen.blit(title, (cx - title.get_width() // 2, 108))
         info = load_font(19).render(
             f"{MODE_INFO[game.mode].label}  ·  分数 {game.score}", True, COLOR_TEXT_DIM
         )
-        self.screen.blit(info, ((self.config.screen_width - info.get_width()) // 2, 158))
+        self.screen.blit(info, ((self.config.screen_width - info.get_width()) // 2, 168))
         self.add_button("resume", "继续游戏", 200, COLOR_ACCENT)
         self.add_button("restart", "重新开始", 260, COLOR_GOLD)
         self.add_button("menu", "返回菜单", 320, COLOR_TEXT_DIM)
         self._draw_buttons()
-        self._footer("ESC 继续游戏   ·   F1 关闭/开启 AI")
+        self._footer("ESC 继续游戏   ·   R 重新开始   ·   F1 关闭/开启 AI")
 
     # ---- 结算界面（截图 1：最终得分 / 最高纪录 / 游戏时长 / 再战） ----
 
@@ -3411,7 +3887,7 @@ class UI:
         title = "YOU WIN!" if won else "GAME OVER"
         title_surf = glow_text(self.font_title(), title, COLOR_TEXT, accent, 6)
         self.screen.blit(title_surf,
-                         ((self.config.screen_width - title_surf.get_width()) // 2 - 4, 84))
+                         ((self.config.screen_width - title_surf.get_width()) // 2 - 4, 76))
         # 数据卡片：局后详细统计（得分/纪录/时长/食物/连击/长度/护盾/原因）
         # 最高纪录按本局实际记录类型查询，AI 局不再显示玩家榜成绩
         record_type = getattr(self, "control_mode", "player")
@@ -3438,6 +3914,14 @@ class UI:
                self.config.screen_width - (self.config.padding + 24) * 2, box_h)
         pygame.draw.rect(self.screen, COLOR_PANEL_LIGHT, box, border_radius=12)
         pygame.draw.rect(self.screen, accent, box, width=2, border_radius=12)
+        pygame.draw.line(self.screen, _shade(accent, 0.55),
+                         (box[0] + 20, box[1] + 2),
+                         (box[0] + box[2] - 20, box[1] + 2), 2)
+        for index in range(1, len(rows)):
+            line_y = box[1] + 11 + index * line_h - 5
+            pygame.draw.line(self.screen, COLOR_BOARD_EDGE,
+                             (box[0] + 16, line_y),
+                             (box[0] + box[2] - 16, line_y), 1)
         for index, (label, value, color) in enumerate(rows):
             y = box[1] + 11 + index * line_h
             left = load_font(14).render(label, True, COLOR_TEXT_DIM)
@@ -3446,15 +3930,21 @@ class UI:
             self.screen.blit(right, (box[0] + box[2] - 20 - right.get_width(), y))
         if new_record:
             badge = load_font(14).render("★ 新纪录", True, COLOR_GOLD)
-            self.screen.blit(
-                badge,
-                ((self.config.screen_width - badge.get_width()) // 2, box_top + box_h + 4),
-            )
+            bx = (self.config.screen_width - badge.get_width()) // 2
+            by = box_top + box_h + 4
+            chip = (bx - 10, by - 3, badge.get_width() + 20,
+                    badge.get_height() + 6)
+            pygame.draw.rect(self.screen, _shade(COLOR_GOLD, 0.18), chip,
+                             border_radius=8)
+            pygame.draw.rect(self.screen, COLOR_GOLD, chip, width=1,
+                             border_radius=8)
+            self.screen.blit(badge, (bx, by))
         # 按钮随卡片高度下移，紧凑屏压缩间距，确保底部不溢出
         btn_top = min(box_top + box_h + 26, self.config.screen_height - 92 - 52)
         self.add_button("again", "再来一局", btn_top, COLOR_ACCENT)
         self.add_button("menu", "返回菜单", btn_top + 56, COLOR_TEXT_DIM)
         self._draw_buttons()
+        self._footer("ENTER 再来一局   ·   R 快速重开   ·   ESC 返回菜单")
 
     # ---- 设置界面（截图 1：音量 / 画面效果 / 键位 / 难度） ----
 
@@ -3508,6 +3998,9 @@ class UI:
             self._setting_row(3, "减少动态效果",
                               "开" if settings.data["reduce_motion"] else "关",
                               "reduce_motion")
+            self._setting_row(4, "提示与预警",
+                              "开" if settings.data["show_hints"] else "关",
+                              "hints")
         elif self.settings_page == 3:
             resolution = RESOLUTIONS[int(settings.data["resolution_index"])][1]
             self._setting_row(0, "分辨率", resolution, "resolution")
@@ -3745,7 +4238,7 @@ class UI:
             pygame.draw.rect(self.screen, accent, rect, width=1, border_radius=8)
             flags = ""
             if incompatible:
-                flags = "  ⚠版本不符"
+                flags = "  ⚠旧规则版本"
             elif getattr(entry, "truncated", False):
                 flags = "  ⚠不完整"
             control = str(getattr(entry, "control_mode", "player"))
@@ -3823,23 +4316,30 @@ def _powerup_color(kind: PowerUpKind):
 
 
 def build_key_bindings(scheme: int) -> Dict[int, Direction]:
-    """按键映射为「转向动作」；规则层只读动作，不认识具体按键。"""
-    bindings: Dict[int, Direction] = {
+    """按键映射为「转向动作」；规则层只读动作，不认识具体按键。
+
+    方案 0=方向键+WASD / 1=仅 WASD / 2=仅 IJKL，与设置页文案保持一致。
+    """
+    arrows: Dict[int, Direction] = {
         pygame.K_UP: Direction.UP,
         pygame.K_DOWN: Direction.DOWN,
         pygame.K_LEFT: Direction.LEFT,
         pygame.K_RIGHT: Direction.RIGHT,
     }
-    if scheme in (0, 1):
-        bindings.update({
-            pygame.K_w: Direction.UP, pygame.K_s: Direction.DOWN,
-            pygame.K_a: Direction.LEFT, pygame.K_d: Direction.RIGHT,
-        })
+    wasd: Dict[int, Direction] = {
+        pygame.K_w: Direction.UP, pygame.K_s: Direction.DOWN,
+        pygame.K_a: Direction.LEFT, pygame.K_d: Direction.RIGHT,
+    }
+    ijkl: Dict[int, Direction] = {
+        pygame.K_i: Direction.UP, pygame.K_k: Direction.DOWN,
+        pygame.K_j: Direction.LEFT, pygame.K_l: Direction.RIGHT,
+    }
+    if scheme == 1:
+        return dict(wasd)
     if scheme == 2:
-        bindings.update({
-            pygame.K_i: Direction.UP, pygame.K_k: Direction.DOWN,
-            pygame.K_j: Direction.LEFT, pygame.K_l: Direction.RIGHT,
-        })
+        return dict(ijkl)
+    bindings = dict(arrows)
+    bindings.update(wasd)
     return bindings
 
 
@@ -4054,7 +4554,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             player = ReplayPlayer(entry, config)
             if player.incompatible:
                 # 录像规则版本与当前不一致，拒绝加载，避免错位重放。
-                ui.set_notice("录像版本不兼容，无法回放")
+                ui.set_notice("旧规则版本录像，无法回放（数据仍保留）")
                 return
             if entry.truncated:
                 # 动作序列被截断的录像无法还原原局，不能当作有效回放。
@@ -4164,6 +4664,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     recorder.mark_control_mode(config.control_mode)
                     continue
 
+                # ---- READY 缓冲/倒计时：ESC 返回菜单，回车/R 跳过倒计时 ----
+                if state is GameState.READY:
+                    if event.key == pygame.K_ESCAPE:
+                        abandon_round()
+                        game.to_menu()
+                        ui.reset_selection()
+                        sfx.play("toggle")
+                    elif event.key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_r):
+                        game.begin()
+                        accumulator = 0.0
+                        last_speed = game.move_fps
+                        sfx.play("go")
+                    continue
+
                 # ---- UI 状态：键盘导航 ----
                 if state in (GameState.MENU, GameState.SETTINGS,
                              GameState.LEADERBOARD, GameState.ACHIEVEMENTS,
@@ -4200,6 +4714,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             sfx.play("toggle")
                             ui.set_notice("已删除录像")
                         continue
+                    elif event.key == pygame.K_r and state in (
+                        GameState.PAUSED, GameState.GAME_OVER, GameState.WON
+                    ):
+                        # 快速重开：暂停页重开本局，结算页再来一局
+                        sfx.play("confirm")
+                        handle_action("restart" if state is GameState.PAUSED
+                                      else "again")
                     elif event.key == pygame.K_ESCAPE:
                         if state is GameState.PAUSED:
                             game.resume()
@@ -4259,15 +4780,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         renderer.on_turn()
                         sfx.play("turn", cooldown=0.045)
 
-            # ---- READY 倒计时期间也允许 ESC 返回主菜单 ----
-            if game.state is GameState.READY:
-                for event in pygame.event.get():
-                    if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                        game.to_menu()
-                        ui.reset_selection()
-                        sfx.play("toggle")
-                        break
-
             if game.state is GameState.READY:
                 before = math.ceil(game.ready_remaining)
                 game.ready_remaining -= dt
@@ -4323,6 +4835,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if step_result.ate_food:
                         renderer.on_eat(game.snake.head,
                                         step_result.food_kind is FoodKind.GOLDEN)
+                        # 倍率逐档提升时给一条明确反馈；封顶后不再刷屏
+                        if 2 <= game.combo <= 5:
+                            renderer.on_notice(
+                                f"连击 x{game.combo_multiplier():.2f}  "
+                                f"+{game.last_gain}"
+                            )
                         if not game.is_over():
                             if step_result.food_kind is FoodKind.GOLDEN:
                                 sfx.play("golden")
@@ -4537,6 +5055,7 @@ _BOOL_SETTINGS: Dict[str, str] = {
     "glow": "show_glow",
     "particles": "show_particles",
     "reduce_motion": "reduce_motion",
+    "hints": "show_hints",
     "ai_show_search": "ai_show_search",
     "auto_record": "auto_record",
 }

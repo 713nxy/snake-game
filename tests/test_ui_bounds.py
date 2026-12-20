@@ -77,7 +77,7 @@ class UiBoundsTests(unittest.TestCase):
     def test_replay_list_renders_with_old_and_new_versions(self):
         """录像列表含旧版本录像时必须能渲染（曾因 S.RULE_VERSION 未定义崩溃）。"""
         import tempfile
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        with tempfile.TemporaryDirectory() as d:
             db = S.SqliteStore(Path(d) / "replays.db")
             rs = S.ReplayStore(db)
             for version, score in (("2.1", 360), ("2.2", 160)):

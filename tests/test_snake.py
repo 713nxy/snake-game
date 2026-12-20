@@ -95,13 +95,23 @@ class SettingActionTests(unittest.TestCase):
 class TailReachableTests(unittest.TestCase):
     """AI：不增长时检查尾格逃生通道；增长时改为评估可达空间面积。"""
 
-    def test_tail_reachable_will_grow(self):
+    def test_will_grow_switches_from_tail_target_to_space(self):
+        """will_grow 必须真正改变判定语义，而不只是多一个参数。"""
         game, _ = make_game(seed=3)
         finder = S.PathFinder(game.config)
-        self.assertTrue(hasattr(finder, "tail_reachable"))
-        import inspect
-        params = inspect.signature(finder.tail_reachable).parameters
-        self.assertIn("will_grow", params, "tail_reachable 缺少 will_grow 参数")
+        body = [(5, 5), (5, 6), (5, 7), (5, 8), (5, 9)]
+        game.snake.body = deque(body)
+        game.snake._occupied = set(body)
+        # 把尾格 (5,9) 四面围死：不增长时「能到达旧尾格」不可能成立
+        game.obstacles = {(4, 9), (6, 9), (5, 10)}
+        self.assertFalse(
+            finder.tail_reachable(game, (5, 4), will_grow=False),
+            "尾格被围死时，不增长判定应失败",
+        )
+        self.assertTrue(
+            finder.tail_reachable(game, (5, 4), will_grow=True),
+            "增长判定应改看可达空间面积，而非旧尾格",
+        )
 
     def test_growing_uses_space_instead_of_tail_target(self):
         """增长时不再要求到达旧尾格，开阔区域应允许吃食物。"""
@@ -172,10 +182,12 @@ class ReplayVersionTests(unittest.TestCase):
         rec.MAX_ACTIONS = 3
         for i in range(5):
             rec.record(i, "UP")
-        self.assertTrue(
-            hasattr(rec, "truncated") and rec.truncated,
-            "超过 MAX_ACTIONS 后应标记 truncated",
+        self.assertTrue(rec.truncated, "超过 MAX_ACTIONS 后应标记 truncated")
+        self.assertEqual(
+            len(rec.entry.actions), 3, "超出上限后不应继续追加动作"
         )
+        entry = rec.finish(game)
+        self.assertTrue(entry.truncated, "finish 应把截断标记写入录像条目")
 
     def test_replay_version_guard(self):
         """构造一条版本不匹配的录像，回放器应给出不兼容标记。"""
@@ -209,42 +221,62 @@ class ShieldTests(unittest.TestCase):
             getattr(game, "invulnerable_steps", 0) > 0,
             "护盾抵挡后应获得无敌步数",
         )
-        self.assertTrue(
-            getattr(game.effects, "shields", 0) == 0 or True  # 兼容实现差异
+        self.assertEqual(
+            game.effects.shields, 0, "护盾抵挡后应消耗一层护盾"
         )
 
 
 class AchievementTests(unittest.TestCase):
     """成就：combo_10 应基于真实连续吃食物，而非累计。"""
 
-    def test_combo_counter_exists(self):
-        game, _ = make_game()
-        self.assertTrue(
-            hasattr(game, "combo") and hasattr(game, "max_combo"),
-            "游戏应维护连击计数与最高连击",
-        )
+    def test_combo_increments_on_consecutive_food(self):
+        """连续吃食物必须真正累加连击，并同步分数与最高连击。"""
+        game, _ = make_game(seed=5)
+        game.snake.body = deque([(5, 5), (5, 6), (5, 7)])
+        game.snake._occupied = set(game.snake.body)
+        game.snake.direction = S.Direction.UP
+        game.snake.clear_turns()
+        for expected_combo in (1, 2):
+            head = game.snake.head
+            target = (head[0], head[1] - 1)
+            game.food = S.Food(target, S.FoodKind.NORMAL, 10)
+            game._free_cells.discard(target)
+            result = game.step()
+            self.assertTrue(result.ate_food, "应吃到正前方的食物")
+            self.assertEqual(game.combo, expected_combo, "连击应逐步累加")
+        self.assertEqual(game.score, 22, "两次普通食物按连击倍率应累计 22 分")
+        self.assertEqual(game.last_gain, 12, "第 2 次应享受 1.25 倍")
+        self.assertAlmostEqual(game.combo_multiplier(), 1.25)
+        self.assertGreaterEqual(game.max_combo, 2, "最高连击应被记录")
 
-    def test_combo_resets_when_not_eating(self):
-        """连击应在实际连续吃食物时累加，中断则清零。"""
+    def test_combo_resets_after_window_expires(self):
+        """超过连击窗口仍未吃到食物时，连击清零。"""
         game, _ = make_game()
         game.combo = 5
+        game.combo_steps = S.COMBO_WINDOW_STEPS
         # 强制食物不在下一步位置
         game.food = S.Food((0, 0), S.FoodKind.NORMAL, 10)
         game.step()
-        self.assertEqual(game.combo, 0, "未吃到食物时连击应清零")
+        self.assertEqual(game.combo, 0, "超过窗口后连击应清零")
 
 
 class LeaderboardModeTests(unittest.TestCase):
     """排行榜：应能区分玩家与 AI 成绩。"""
 
-    def test_submit_accepts_control_mode(self):
+    def test_submit_isolates_control_modes(self):
+        """control_mode 必须真正隔离榜单，而不只是函数多一个形参。"""
         with tempfile.TemporaryDirectory() as d:
             store = S.SqliteStore(Path(d) / "t.db")
             try:
                 lb = S.Leaderboard(store)
-                import inspect
-                params = inspect.signature(lb.submit).parameters
-                self.assertIn("control_mode", params, "submit 应支持 control_mode")
+                lb.submit(S.GameMode.CLASSIC, 100, 10.0, "HUMAN", "player")
+                lb.submit(S.GameMode.CLASSIC, 900, 10.0, "BOT", "ai")
+                players = lb.records(S.GameMode.CLASSIC, "player")
+                bots = lb.records(S.GameMode.CLASSIC, "ai")
+                self.assertEqual([r["player_name"] for r in players], ["HUMAN"])
+                self.assertEqual([r["player_name"] for r in bots], ["BOT"])
+                self.assertEqual(lb.best(S.GameMode.CLASSIC, "player"), 100)
+                self.assertEqual(lb.best(S.GameMode.CLASSIC, "ai"), 900)
             finally:
                 store.close()
 
