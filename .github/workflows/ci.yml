@@ -9,11 +9,23 @@ on:
 jobs:
   test:
     name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        # ubuntu-latest 已升级到 26.04，其 toolcache 不再提供 Python 3.9；
+        # 3.9 固定在 22.04，其余沿用最新 runner。
+        include:
+          - python-version: "3.9"
+            os: ubuntu-22.04
+          - python-version: "3.10"
+            os: ubuntu-latest
+          - python-version: "3.11"
+            os: ubuntu-latest
+          - python-version: "3.12"
+            os: ubuntu-latest
+          - python-version: "3.13"
+            os: ubuntu-latest
     env:
       SDL_VIDEODRIVER: dummy
       SDL_AUDIODRIVER: dummy

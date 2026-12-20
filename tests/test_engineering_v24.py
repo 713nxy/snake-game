@@ -171,13 +171,15 @@ class HudLayoutTests(unittest.TestCase):
                 game.effects.activate(S.PowerUpKind.SLOW)
                 game.effects.activate(S.PowerUpKind.SHIELD)
                 screen.fill((0, 0, 0))
+                # 与「绘制前」逐点比较：只要求右侧确实产生了像素变化，
+                # 不假定具体颜色或字形位置（Linux 无中文字体时字形会不同）。
+                before = screen.copy()
                 renderer._draw_hud(game)
-                # 顶栏右侧应确实被倒计时/效果标签绘制，而非整块空白
                 hits = 0
-                for px in range(cfg.screen_width - cfg.padding - 130,
-                                cfg.screen_width - cfg.padding, 10):
-                    for py in (10, 30, 50):
-                        if screen.get_at((px, py))[:3] != (0, 0, 0):
+                for px in range(cfg.screen_width // 2,
+                                cfg.screen_width - cfg.padding, 3):
+                    for py in range(4, cfg.hud_height - 4, 3):
+                        if screen.get_at((px, py))[:3] != before.get_at((px, py))[:3]:
                             hits += 1
                 self.assertGreater(hits, 0, f"{size}px 顶栏右侧未绘制任何内容")
 
